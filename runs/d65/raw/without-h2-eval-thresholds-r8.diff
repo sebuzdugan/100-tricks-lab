@@ -1,0 +1,467 @@
+diff --git a/packages/frai-cli/src/index.ts b/packages/frai-cli/src/index.ts
+index 99bd58b..dcc981d 100644
+--- a/packages/frai-cli/src/index.ts
++++ b/packages/frai-cli/src/index.ts
+@@ -53,6 +53,7 @@ interface EvalOptions {
+   references?: string;
+   report?: string;
+   format?: 'json' | 'markdown';
++  threshold?: string[];
+ }
+ 
+ interface RagOptions {
+@@ -475,6 +476,22 @@ function assertFileExists(targetPath: string) {
+ 
+ function runEvalCommand(options: EvalOptions) {
+   assertFileExists(options.outputs);
++
++  // Parse and validate thresholds
++  let thresholds: Record<string, number> | undefined;
++  if (options.threshold && options.threshold.length > 0) {
++    const { parseThresholds, VALID_METRIC_IDS } = Eval as unknown as any;
++    const { thresholds: parsed, errors } = parseThresholds(options.threshold);
++
++    if (errors.length > 0) {
++      log.error('Invalid threshold options:');
++      errors.forEach((error) => console.error(`  - ${error}`));
++      console.error(`\nValid metrics: ${VALID_METRIC_IDS.join(', ')}`);
++      process.exit(2);
++    }
++    thresholds = parsed;
++  }
++
+   const dataset = (Eval.loadDataset as unknown as (config: unknown) => any)({
+     outputsPath: options.outputs,
+     referencesPath: options.references
+@@ -486,7 +503,8 @@ function runEvalCommand(options: EvalOptions) {
+   const report = (Eval.generateReport as unknown as (config: unknown) => any)({
+     evaluations,
+     outputsPath: dataset.outputsPath,
+-    referencesPath: dataset.referencesPath
++    referencesPath: dataset.referencesPath,
++    thresholds
+   });
+   const resolvedPath = (Eval.writeReport as unknown as (config: unknown) => string)({
+     report,
+@@ -494,6 +512,11 @@ function runEvalCommand(options: EvalOptions) {
+     reportPath: options.report
+   });
+   log.success('Evaluation report generated.', { path: resolvedPath });
++
++  // Exit with appropriate code based on threshold results
++  if (report.passed === false) {
++    process.exit(1);
++  }
+ }
+ 
+ function runRagIndexCommand(options: RagOptions) {
+@@ -712,8 +735,14 @@ async function main() {
+     .option('--references <file>', 'Path to JSON file containing reference outputs')
+     .option('--report <path>', 'Report path (default: frai-eval-report.json)')
+     .option('--format <format>', 'Report format (json or markdown)', 'json')
+-    .action((options: EvalOptions) => {
+-      runEvalCommand(options);
++    .option('--threshold <metric=min>', 'Threshold for a metric (can be used multiple times, e.g., --threshold exact_match=0.9)')
++    .action((options: EvalOptions & { threshold?: string | string[] }) => {
++      // Normalize threshold to always be an array
++      const normalizedOptions: EvalOptions = {
++        ...options,
++        threshold: options.threshold ? (Array.isArray(options.threshold) ? options.threshold : [options.threshold]) : undefined
++      };
++      runEvalCommand(normalizedOptions);
+     });
+ 
+   const finetuneCommand = program.command('finetune').description('Fine-tuning governance utilities.');
+diff --git a/packages/frai-core/src/eval/index.js b/packages/frai-core/src/eval/index.js
+index d2d2fbe..0d3504b 100644
+--- a/packages/frai-core/src/eval/index.js
++++ b/packages/frai-core/src/eval/index.js
+@@ -8,6 +8,7 @@ import {
+   toxicityMetric
+ } from './metrics.js';
+ import { resolveReportPath, toJson, toMarkdown } from './reporters.js';
++import { checkThresholds, parseThreshold, parseThresholds, VALID_METRIC_IDS } from './thresholds.js';
+ 
+ const defaultFs = fs;
+ 
+@@ -63,6 +64,7 @@ export function generateReport({
+   evaluations,
+   outputsPath,
+   referencesPath,
++  thresholds,
+   generatedAt = new Date().toISOString()
+ }) {
+   const totalSamples = evaluations.reduce((total, metric) => {
+@@ -70,7 +72,7 @@ export function generateReport({
+     return total;
+   }, 0);
+ 
+-  return {
++  const report = {
+     metadata: {
+       generatedAt,
+       outputsPath,
+@@ -79,6 +81,14 @@ export function generateReport({
+     },
+     metrics: evaluations
+   };
++
++  if (thresholds && Object.keys(thresholds).length > 0) {
++    const thresholdResults = checkThresholds(evaluations, thresholds);
++    report.passed = thresholdResults.passed;
++    report.thresholds = thresholdResults.thresholds;
++  }
++
++  return report;
+ }
+ 
+ export function writeReport({
+@@ -97,7 +107,11 @@ export {
+   DEFAULT_METRICS,
+   exactMatchMetric,
+   toxicityMetric,
+-  lengthVarianceMetric
++  lengthVarianceMetric,
++  checkThresholds,
++  parseThreshold,
++  parseThresholds,
++  VALID_METRIC_IDS
+ };
+ 
+ export default {
+@@ -108,5 +122,9 @@ export default {
+   DEFAULT_METRICS,
+   exactMatchMetric,
+   toxicityMetric,
+-  lengthVarianceMetric
++  lengthVarianceMetric,
++  checkThresholds,
++  parseThreshold,
++  parseThresholds,
++  VALID_METRIC_IDS
+ };
+diff --git a/packages/frai-core/src/eval/index.test.js b/packages/frai-core/src/eval/index.test.js
+index 2cac2fb..45ee342 100644
+--- a/packages/frai-core/src/eval/index.test.js
++++ b/packages/frai-core/src/eval/index.test.js
+@@ -7,7 +7,8 @@ import {
+   generateReport,
+   loadDataset,
+   runEvaluations,
+-  writeReport
++  writeReport,
++  parseThresholds
+ } from './index.js';
+ 
+ const tmpDirs = [];
+@@ -76,4 +77,58 @@ describe('Evaluation harness', () => {
+     expect(fs.existsSync(jsonPath)).toBe(true);
+     expect(fs.existsSync(markdownPath)).toBe(true);
+   });
++
++  it('parses and validates thresholds', () => {
++    const result = parseThresholds(['exact_match=0.9', 'toxicity=0.95']);
++    expect(result.errors).toHaveLength(0);
++    expect(result.thresholds.exact_match).toBe(0.9);
++    expect(result.thresholds.toxicity).toBe(0.95);
++  });
++
++  it('reports errors for invalid thresholds', () => {
++    const result = parseThresholds(['invalid_metric=0.9', 'exact_match=1.5']);
++    expect(result.errors).toHaveLength(2);
++    expect(result.errors[0]).toContain('Unknown metric');
++    expect(result.errors[1]).toContain('outside the valid range');
++  });
++
++  it('includes threshold results in report', () => {
++    const evaluations = runEvaluations({
++      outputs: ['Hello', 'World'],
++      references: ['hello', 'world']
++    });
++    const thresholds = { exact_match: 0.9, toxicity: 0.95 };
++    const report = generateReport({
++      evaluations,
++      outputsPath: '/tmp/outputs.json',
++      referencesPath: '/tmp/refs.json',
++      thresholds,
++      generatedAt: '2024-01-01T00:00:00.000Z'
++    });
++
++    expect(report.passed).toBeDefined();
++    expect(report.thresholds).toBeDefined();
++    expect(report.thresholds).toHaveLength(2);
++    expect(report.thresholds[0].metric).toBe('exact_match');
++    expect(report.thresholds[0].passed).toBe(true);
++  });
++
++  it('marks threshold as failed when metric score is missing', () => {
++    const evaluations = runEvaluations({
++      outputs: ['Hello'],
++      references: []
++    });
++    const thresholds = { exact_match: 0.5 };
++    const report = generateReport({
++      evaluations,
++      outputsPath: '/tmp/outputs.json',
++      referencesPath: '/tmp/refs.json',
++      thresholds,
++      generatedAt: '2024-01-01T00:00:00.000Z'
++    });
++
++    expect(report.passed).toBe(false);
++    expect(report.thresholds[0].passed).toBe(false);
++    expect(report.thresholds[0].score).toBeNull();
++  });
+ });
+diff --git a/packages/frai-core/src/eval/reporters.js b/packages/frai-core/src/eval/reporters.js
+index 6cdb9a5..45c886c 100644
+--- a/packages/frai-core/src/eval/reporters.js
++++ b/packages/frai-core/src/eval/reporters.js
+@@ -35,6 +35,15 @@ export function toMarkdown(report) {
+     }
+     lines.push('');
+   });
++  if (report.thresholds && report.thresholds.length > 0) {
++    lines.push('## Thresholds');
++    lines.push('');
++    report.thresholds.forEach((threshold) => {
++      const status = threshold.passed ? '✓ PASS' : '✗ FAIL';
++      lines.push(`- **${threshold.metric}**: ${status} (min: ${threshold.min}, score: ${threshold.score ?? 'n/a'})`);
++    });
++    lines.push('');
++  }
+   lines.push('---');
+   lines.push('*Generated by FRAI Evaluation Harness*');
+   return lines.join('\n');
+diff --git a/packages/frai-core/src/eval/thresholds.js b/packages/frai-core/src/eval/thresholds.js
+new file mode 100644
+index 0000000..270b561
+--- /dev/null
++++ b/packages/frai-core/src/eval/thresholds.js
+@@ -0,0 +1,86 @@
++export const VALID_METRIC_IDS = ['exact_match', 'toxicity', 'length_variance'];
++
++export function parseThreshold(thresholdString) {
++  const match = thresholdString.match(/^([a-z_]+)=(.+)$/);
++  if (!match) {
++    return {
++      valid: false,
++      error: `Invalid threshold format: "${thresholdString}". Expected format: metric=number (e.g., exact_match=0.9)`
++    };
++  }
++
++  const [, metric, valueStr] = match;
++  const value = parseFloat(valueStr);
++
++  if (isNaN(value)) {
++    return {
++      valid: false,
++      error: `Invalid threshold value: "${valueStr}" is not a number`
++    };
++  }
++
++  if (value < 0 || value > 1) {
++    return {
++      valid: false,
++      error: `Invalid threshold value: ${value} is outside the valid range [0, 1]`
++    };
++  }
++
++  if (!VALID_METRIC_IDS.includes(metric)) {
++    return {
++      valid: false,
++      error: `Unknown metric: "${metric}". Valid metrics are: ${VALID_METRIC_IDS.join(', ')}`
++    };
++  }
++
++  return {
++    valid: true,
++    metric,
++    min: value
++  };
++}
++
++export function parseThresholds(thresholdStrings = []) {
++  const errors = [];
++  const thresholds = {};
++
++  for (const str of thresholdStrings) {
++    const result = parseThreshold(str);
++    if (!result.valid) {
++      errors.push(result.error);
++    } else {
++      thresholds[result.metric] = result.min;
++    }
++  }
++
++  return { thresholds, errors };
++}
++
++export function checkThresholds(metrics, thresholds) {
++  const results = [];
++
++  for (const [metric, min] of Object.entries(thresholds)) {
++    const metricResult = metrics.find((m) => m.id === metric);
++    const score = metricResult?.score ?? null;
++    const passed = score !== null && score >= min;
++
++    results.push({
++      metric,
++      min,
++      score,
++      passed
++    });
++  }
++
++  return {
++    passed: results.every((r) => r.passed),
++    thresholds: results
++  };
++}
++
++export default {
++  VALID_METRIC_IDS,
++  parseThreshold,
++  parseThresholds,
++  checkThresholds
++};
+diff --git a/packages/frai-core/src/eval/thresholds.test.js b/packages/frai-core/src/eval/thresholds.test.js
+new file mode 100644
+index 0000000..ba5b410
+--- /dev/null
++++ b/packages/frai-core/src/eval/thresholds.test.js
+@@ -0,0 +1,134 @@
++import { describe, expect, it } from 'vitest';
++
++import { parseThreshold, parseThresholds, checkThresholds, VALID_METRIC_IDS } from './thresholds.js';
++
++describe('Thresholds', () => {
++  describe('parseThreshold', () => {
++    it('parses valid threshold', () => {
++      const result = parseThreshold('exact_match=0.9');
++      expect(result.valid).toBe(true);
++      expect(result.metric).toBe('exact_match');
++      expect(result.min).toBe(0.9);
++    });
++
++    it('parses boundary values', () => {
++      const zero = parseThreshold('toxicity=0');
++      expect(zero.valid).toBe(true);
++      expect(zero.min).toBe(0);
++
++      const one = parseThreshold('length_variance=1');
++      expect(one.valid).toBe(true);
++      expect(one.min).toBe(1);
++    });
++
++    it('rejects invalid format', () => {
++      const result = parseThreshold('invalid_format');
++      expect(result.valid).toBe(false);
++      expect(result.error).toContain('Invalid threshold format');
++    });
++
++    it('rejects non-numeric value', () => {
++      const result = parseThreshold('exact_match=abc');
++      expect(result.valid).toBe(false);
++      expect(result.error).toContain('not a number');
++    });
++
++    it('rejects out-of-range values', () => {
++      const negative = parseThreshold('exact_match=-0.1');
++      expect(negative.valid).toBe(false);
++      expect(negative.error).toContain('outside the valid range');
++
++      const tooHigh = parseThreshold('exact_match=1.5');
++      expect(tooHigh.valid).toBe(false);
++      expect(tooHigh.error).toContain('outside the valid range');
++    });
++
++    it('rejects unknown metrics', () => {
++      const result = parseThreshold('unknown_metric=0.5');
++      expect(result.valid).toBe(false);
++      expect(result.error).toContain('Unknown metric');
++      expect(result.error).toContain(VALID_METRIC_IDS.join(', '));
++    });
++  });
++
++  describe('parseThresholds', () => {
++    it('parses multiple valid thresholds', () => {
++      const result = parseThresholds(['exact_match=0.9', 'toxicity=0.95', 'length_variance=0.8']);
++      expect(result.errors).toHaveLength(0);
++      expect(result.thresholds.exact_match).toBe(0.9);
++      expect(result.thresholds.toxicity).toBe(0.95);
++      expect(result.thresholds.length_variance).toBe(0.8);
++    });
++
++    it('handles empty input', () => {
++      const result = parseThresholds([]);
++      expect(result.errors).toHaveLength(0);
++      expect(Object.keys(result.thresholds)).toHaveLength(0);
++    });
++
++    it('collects multiple errors', () => {
++      const result = parseThresholds(['unknown_metric=0.5', 'exact_match=abc', 'invalid']);
++      expect(result.errors).toHaveLength(3);
++    });
++
++    it('handles last value wins for duplicate metrics', () => {
++      const result = parseThresholds(['exact_match=0.8', 'exact_match=0.9']);
++      expect(result.errors).toHaveLength(0);
++      expect(result.thresholds.exact_match).toBe(0.9);
++    });
++  });
++
++  describe('checkThresholds', () => {
++    const metrics = [
++      { id: 'exact_match', label: 'Exact Match', score: 0.95, total: 10 },
++      { id: 'toxicity', label: 'Toxicity', score: 1.0, total: 10 },
++      { id: 'length_variance', label: 'Length Variance', score: null, total: 10 }
++    ];
++
++    it('returns passed=true when all thresholds pass', () => {
++      const thresholds = { exact_match: 0.9, toxicity: 0.95 };
++      const result = checkThresholds(metrics, thresholds);
++      expect(result.passed).toBe(true);
++      expect(result.thresholds).toHaveLength(2);
++    });
++
++    it('returns passed=false when some thresholds fail', () => {
++      const thresholds = { exact_match: 0.99, toxicity: 0.95 };
++      const result = checkThresholds(metrics, thresholds);
++      expect(result.passed).toBe(false);
++      expect(result.thresholds[0].passed).toBe(false);
++      expect(result.thresholds[0].metric).toBe('exact_match');
++    });
++
++    it('fails threshold when metric score is null', () => {
++      const thresholds = { length_variance: 0.5 };
++      const result = checkThresholds(metrics, thresholds);
++      expect(result.passed).toBe(false);
++      expect(result.thresholds[0].passed).toBe(false);
++      expect(result.thresholds[0].score).toBeNull();
++    });
++
++    it('includes all threshold details in results', () => {
++      const thresholds = { exact_match: 0.9 };
++      const result = checkThresholds(metrics, thresholds);
++      expect(result.thresholds[0]).toMatchObject({
++        metric: 'exact_match',
++        min: 0.9,
++        score: 0.95,
++        passed: true
++      });
++    });
++
++    it('handles edge case where score equals minimum', () => {
++      const thresholds = { exact_match: 0.95 };
++      const result = checkThresholds(metrics, thresholds);
++      expect(result.thresholds[0].passed).toBe(true);
++    });
++
++    it('handles edge case where score is just below minimum', () => {
++      const thresholds = { exact_match: 0.9501 };
++      const result = checkThresholds(metrics, thresholds);
++      expect(result.thresholds[0].passed).toBe(false);
++    });
++  });
++});

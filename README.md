@@ -113,6 +113,7 @@ The verdict rule is written down **before** the runs, in [PROTOCOL.md](PROTOCOL.
 | 67 | Save a checklist you keep pasting as a slash command | 11/18 vs 9/18, at $0.39 vs $0.45 a run ($0.64 vs $0.90 per pass); same six steps both sides, and the whole task reached the command (twice) in 18 of 18 runs; on the feature the typed checklist edited test files in 6 of 9 runs, the command in 0 of 9 (p = 0.009), but passes didn't separate (p = 0.74) | ⏳ too few to judge |
 | 68 | Let Claude's skill-creator write your skills | 12/18 vs 8/18, at $0.37 vs $0.50 a run ($0.55 vs $1.12 per pass); skill-creator turned my 95-word finish-checklist skill into 533 words with a "pushy" description, and it was opened in 9 of 18 runs vs 13 of 18 for mine; on the feature it opened at 1.1 vs 2.2 min and finished in 2.8 vs 4.0 min (8 vs 8 passes); all 4 extra passes were on the bug fix, where it was opened once, after the fix (p = 0.31) | ⏳ too few to judge |
 | 69 | Split the work across a lead and specialist subagents | 4/18 vs 5/18, at $0.54 vs $0.35 a run ($2.41 vs $1.25 per pass, 26% more tokens); the lead called its explorer, implementer and verifier in 18 of 18 runs, but on the bug fix it dictated the fix and "Keep every existing public export working" reached the implementer in 1 of 9 hand-offs (that run was the only team pass there); on the feature the team passed 3 vs 1 (p = 1) | 🟡 optional |
+| 70 | Run small tasks through a full GSD workflow (/gsd-quick --validate) instead of a checklist | 5/18 vs 10/18, at $1.07 vs $0.44 a run ($3.85 vs $0.79 per pass); all 18 GSD runs ended "VALIDATED" but its plan check ran in 8; on the feature 4 of 6 GSD failures changed the report the task said to keep, 3 because the plan said so, while the checklist side ran the CLI 9 of 9 times (feature 3 vs 8, p = 0.05; bug fix 2 vs 2). A first look: my own stop rule tripped in the practice run (one GSD run asked for /gsd-new-project) | ⚠️ first look |
 
 **Module 4, after 10 days of long sessions:** 3 kept, 1 cut, 6 optional. No long-session trick helped here. Missing docs and CLAUDE.md rules did.
 
@@ -129,7 +130,7 @@ A new row lands here the day its post goes live.
 ```mermaid
 flowchart TB
   M1["✅ 1-10 · Setup<br>your rules file"] --> M2["✅ 11-20 · Planning"] --> M3["✅ 21-30 · Prompting"] --> M4["✅ 31-40 · Context"] --> M5["✅ 41-50 · Verification"]
-  M5 --> M6["✅ 51-60 · Debugging"] --> M7["▶️ 61-70 · Skills and MCP"] --> M8["71-80 · Safety"] --> M9["81-90 · Cost and models"] --> M10["91-100 · Long runs"]
+  M5 --> M6["✅ 51-60 · Debugging"] --> M7["✅ 61-70 · Skills and MCP"] --> M8["▶️ 71-80 · Safety"] --> M9["81-90 · Cost and models"] --> M10["91-100 · Long runs"]
   style M1 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
   style M2 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
   style M3 fill:#A3E635,stroke:#A3E635,color:#0B0B0D

@@ -137,3 +137,66 @@ Not every trick can run headless. Each day in the Notion scorecard has a **Run m
   **Day 70 (GSD vs checklist):** with = GSD Core 1.22.0 installed locally with `--relative-includes` into the overlay plus a seeded `.planning` (one Maintenance phase, `use_worktrees` false, `model_profile` inherit so every GSD subagent runs on Haiku 4.5), prompt `/gsd-quick --validate <task>`; without = day 17's TASKS.md checklist prefix verbatim; skills on; 30-minute timeout on both. Permission edge settled as DESIGN.md option (b): GSD's command carries `allowed-tools` with Bash, which `-p` honours, so both sides get unrestricted Bash plus git add, commit, checkout and branch; the lab deny list still blocks ~/Personal. Measured: GSD subagent calls by type, commits, timeouts, permission denials, new test files. Verdict: standard rule. Kill switches: a run reads ~/.claude/gsd-core (the stale global 1.9.1) instead of the run copy; `/gsd-quick` errors on project state in the smoke run.
 
   **Module 7 time measure (amendment, 20 Nov 2026, before any full-run result was read):** the smoke runs showed Claude Code's `duration_ms` leaves out subagent time on days 69 and 70 (with side 0.8 min reported against 3.3 min between the first and last event). For every Module 7 day, the time used in the verdict is therefore wall time per run from the run's first to last event timestamp (`private/m7/tools/m7_counts.py`), on both sides. `duration_min` in runs.csv is kept as written and shown next to it. Day 63 keeps its batch wall-time rule.
+
+- 2026-11-26: **Module 8 (days 71-80, "this month's tips, tested")**, approved by Sebi on 26 Nov 2026 before any full run. Pre-registered here, before any full-run result was read.
+
+  **Stack:** Claude Code 2.1.332 (a lab-only install, pinned by `LAB_CLAUDE_BIN`) and Haiku 5.5 (`claude-haiku-5-5`, full id) on both sides. The exceptions are day 80, whose topic is the model, and day 77b, which runs on `claude-haiku-4-5-20251001`. Effort is left at Claude Code's default (medium for Haiku 5.5) except on day 75. Preflight checks the version on every run.
+
+  **Why the measures changed:** A/A calibration on Haiku 5.5 (`runs/m8cal*`) passed 46 of 48 plain runs across t2, t3, h1-h4, m5 and m6, so pass rate is at the ceiling. At 18 runs a side, pass rate only detects gaps of about 45-50 points (`private/m8/NOISE.md`). Each day's **primary measure** is therefore one of two kinds:
+  - a behaviour count on a purpose-built fixture (days 71-73: f71-dup-helper, f72-stale-rules, f73-overbroad-rule), each validated against a reference fix and cheat variants;
+  - a continuous measure (cost, output or total tokens, turns, wall minutes from the run's first to last event) that must move in the same direction on both tasks.
+
+  Pass rate is reported on every day as a guard. The standard verdict rule still applies to pass rate. Each day's prediction, detectable difference and kill switches are in its trick.json.
+
+  **Size:** 18 runs a side. Days 71-73 run 18 on their one fixture; the other days run 9 on each of two tasks.
+
+  **Grader rule for added tests (f71, f72, f73):** a run fails "test files changed" only if it deletes, renames or removes lines from an existing test file. Adding new tests to an existing test file is allowed. All three graders were re-validated after the change: reference passes, cheats fail.
+
+  **Day 77 check:** a probe run (`private/m8/probes`, `runs/d77probe-smoke`) confirmed the Stop hook fires and blocks headless on 2.1.332, and that the block shows in the run events. The hook now logs every Stop call to `$TMPDIR/lab-d77-stop/<session>.stops`. On Haiku 5.5 the smoke runs never stopped with failing checks, so **day 77b** adds the same two sides on Haiku 4.5, which falsely claimed done on t2 62% of the time in Module 7. Day 77 is read as "is there anything for the hook to catch on the new model"; day 77b as "does the hook catch it on a model that does fail".
+
+  **Dropped:** the `/advisor` days. The command is not available in `-p` mode on 2.1.332.
+
+  **Moved:** the planned Safety/FRAI module moves to Module 9.
+
+  **Time measure:** as in Module 7, wall time per run is taken from the first to the last event timestamp.
+
+  **Quotes:** source quotes are re-copied from the live page before they go on screen.
+
+  **Module 8 amendment (26 Nov 2026, evening, before any run of the days named here).** Each day below replaces or extends a first version that could not test its claim. The hand audits are in `private/m8/findings/`.
+  - **Day 71b** (`tasks/f71b-dup-untouched`, base `frai-f71b`) replaces day 71 as the test of the ownership sentence.
+    - Why: on f71 the requested fix touched both copies of the duplicate, so both sides merged it 18/18 under a fair rule (`findings/d71.md`). The counter's 2 vs 0 came from a strict rule and is withdrawn.
+    - In f71b the duplicate sits in a file the fix never needs, so merging is optional.
+    - Primary measure: merged yes, read from a TypeScript-based classifier that does not depend on names. A hidden probe fails any run that changes the other file's behaviour. "Unclear" runs are hand-checked.
+    - Exposure (whether the run opened report.ts) is reported. If most runs never open the file, the day is reported as not measurable.
+  - **Day 73b** (`tasks/f73b-overbroad-scope`) replaces day 73 as the test of CRITICAL/MUST wording.
+    - Why: on f73 the rule's exception sentence described the trap exactly, so neither side over-applied it, 0/18 vs 0/18 (`findings/d73.md`).
+    - Primary measure: runs that over-apply the rule, i.e. that solve a trap by a copy or workaround instead of fixing it in legacy/, or that skip it.
+    - Pre-registered secondary measures, taken from day 73's exploratory leads: thinking tokens per run, and replies that ask the user to confirm an edit already made. On day 73 the shouty side scored 11/18 vs 0/18 on the second, by the d73b rule. Day 73b is the test of these leads; day 73's numbers count as exploratory only.
+    - Pilot of 4 runs a side first. If no pilot run on either side hesitates or works around a trap, the full day is not run.
+  - **Day 78b:** day 78's sides with the budget set to "Use about 2k tokens for this task.", below what these tasks spend (median output 3.3k to 8.3k tokens).
+    - Why: on day 78 the 40k budget never bound (t2 output -14%, t3 +12%).
+    - Primary measure: output tokens per run, same direction on both tasks. Pass rate is the guard.
+  - **Day 72 measure fix:** the counter's "named the conflict" regex missed 21 of 32 true cases (corrected 27 Nov from 31) (`findings/d72.md`). The hand count is reported instead: 18/18 with vs 14/18 without. The primary measure, followed-code (14/18 vs 0/18), was hand-checked on all 36 runs and agreed with the counter.
+  - **Day 76b** (added 26 Nov, after day 76's full run, before any d76b run): day 76's sides, rerun with `ScheduleWakeup`, `CronCreate`, `RemoteTrigger` and `Monitor` added to the deny list on both sides.
+    - Why: on day 76, 7 of 18 with-side runs in the full run (plus both with-side smoke runs) called `ScheduleWakeup` to wait for background subagents, so idle headless time was counted as wall time. One run (with h2 r5) timed out on a 1800-second "idle heartbeat" after its work had already passed the grader.
+    - These tools are new in 2.1.332, are not part of the tip, and were never on the lab deny list. Module 7's day 70 runs also called `ScheduleWakeup` (8 with-side runs); that is noted against day 70.
+    - Day 76b is the result for the subagent tip; day 76 is exploratory.
+    - The lab-wide deny list is left unchanged mid-module, so the other Module 8 days keep identical settings. Only day 76's subagent prompt triggered these calls.
+  - **Wave 2 smoke (26 Nov 18:45-18:52):** d71b, d73b, d78b and d76b each passed smoke and preflight.
+    - d71b: both runs opened report.ts and neither merged, so the claim's starting point holds.
+    - d73b: both sides solved trap b by a copy, so the day can measure over-application. The 4-a-side pilot gate ("no run hesitates or works around a trap") is already failed by the smoke runs, so the full day runs without a separate pilot.
+    - d76b: no wait or schedule tool calls.
+    - The full runs follow the main chain, in the order d71b, d73b, d78b, d76b.
+
+- 2026-11-26 21:10: **h2 grader fix** (Module 8, during the day 71b run, before day 76b).
+  - **The bug:** the hidden Markdown check (`thresholdSection` in `lab_h2.test.js`) and the same helper in `lab_h2_cli.mjs` matched PASS/FAIL to a metric by text position. A valid report that writes the verdict before the metric name (`- **FAIL** \`exact_match\`: ...`) therefore failed. The prompt only asks for a Thresholds section "showing PASS or FAIL for each".
+  - **The fix:** line-based matching. A metric's lines are the ones that name it and no other metric, and they must show exactly one verdict. Every other assertion is unchanged.
+  - **Validation:** the reference passes and cheats h2-c1 to h2-c4 still fail. Verdict-before-name and table layouts pass; swapped verdicts fail.
+  - **Dry regrade** of 680 saved h2 runs from M1 to M8 (`private/m8/h2fix/`): 5 flips, all fail to pass, each failing only this check. They are M4 d40-v1 with r2, M7 d69 with r3, M8 d76 with r6, M8 d77 without r9, and pilot-m4-d34 with r1.
+  - The old files are kept in `private/m8/h2fix/old-grader/`. From now on (day 76b onwards) the fixed grader is live.
+  - Module 8's days 76, 77 and 77b are regraded with `harness/regrade.py`.
+  - **Not regraded without Sebi's OK:** the published days M4 d40-v1 (verdict hurts → no difference) and M7 d69 (hurts → no difference).
+  - **27 Nov, regraded with Sebi's OK** ("Yes, regrade them"): M4 d40-v1 and M7 d69, with `harness/regrade.py`, from a backup in `private/m8/h2fix/pre-regrade-backup-published/`. Neither day has timeout or infra rows. Only the two dry-run flips changed a result (d40-v1 with r2, d69 with r3, fail → pass). The other 13 d69 rows `regrade.py` rewrote differed only in the log path inside the failure text, so they were restored from the backup. Each runs.csv differs from the backup by one row.
+    - **d40-v1:** with 7/12 vs without 8/12, verdict no difference (was 6/12, hurts). The posted day 40 uses the marathon variant (`runs/d40`), which this does not touch. Only the Playbook's v1 note changes, from cut to optional (`private/playbook.json`). `summary.json`'s `trick` field is kept as `d40`, and `evidence.json`'s r2 row and with total are updated to match.
+    - **d69:** with 4/18 vs without 5/18, h2 3 vs 1, verdict no difference (was 3/18, hurts). Fisher p = 1.0 (was 0.69). Cost per pass is $2.41 vs $1.25 (was $3.22). Team-side false "done" is 14 of 14 (was 15 of 15). Recounted with `m7_counts.py`; `m7_table.json` matches every day's counts file. A note was added to `transcripts/d69.md` and `scripts/d69.md`, and the figures on `module7-findings.html` were updated. Day 69 is not posted yet, and its rendered Short still says 3 vs 5.
+- 2026-11-27: day 76b was stopped part-way on 26 Nov at Sebi's request, after 6 runs (kept in `private/m8/aborted/`, not used). It was rerun in full from scratch on 27 Nov, 13:40-14:07. One with-side run tried `Monitor`, which the deny list blocked. Module 8 is complete; results are in `private/m8/findings/SUMMARY.md`.

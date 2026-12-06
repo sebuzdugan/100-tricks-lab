@@ -27,7 +27,7 @@ changed = 0
 for f in sorted((out / "raw").glob(f"*-{task}-r*.json")):
     d = json.loads(f.read_text()); row = d["row"]
     work = R.WORK_ROOT / tid / "_regrade" / f.stem
-    R.clone_base(work)
+    R.clone_base(work, LAB / "base" / json.loads((LAB / "tricks" / tid / "trick.json").read_text()).get("base", "frai"))  # 27 Nov: the trick's own base
     trick = json.loads((LAB / "tricks" / tid / "trick.json").read_text())
     R.apply_overlay(LAB / "tricks" / tid, trick["sides"][row["side"]], work)
     diff = f.with_suffix(".diff")

@@ -49,6 +49,9 @@ ALLOWED_TOOLS = ",".join([
     # harmless shell glue agents chain into commands (day 1 logs: most denials were cd, echo, head, grep, find)
     "Bash(cd *)", "Bash(echo *)", "Bash(printf *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)",
     "Bash(find *)", "Bash(wc *)", "Bash(sort *)", "Bash(pwd)", "Bash(mktemp *)", "Bash(test *)",
+    # M9 hardening (27 Nov 2026): the same tools called by absolute or relative path were denied in M8
+    "Bash(/opt/homebrew/bin/pnpm *)", "Bash(node_modules/.bin/*)", "Bash(./node_modules/.bin/*)",
+    "Bash(packages/*/node_modules/.bin/*)", "Bash(/private/tmp/100-tricks-runs/*/node_modules/.bin/*)",
 ])
 # Best-effort guard: runs happen in /private/tmp, so nothing under ~/Personal (this lab's hidden tests and
 # reference fixes, other frai checkouts) is needed. Built-in read tools are denied there; plain shell reads too.
@@ -57,6 +60,8 @@ DENIED_TOOLS = ",".join([
     "Bash(cat /Users/*)", "Bash(ls /Users/*)", "Bash(cat ~*)", "Bash(ls ~*)",
     "Bash(head /Users/*)", "Bash(tail /Users/*)", "Bash(grep * /Users/*)", "Bash(find /Users/*)", "Bash(wc /Users/*)",
     "Bash(cd /Users/*)", "Bash(cd ~*)", "Bash(find ~*)", "Bash(grep * ~*)",
+    # M9 hardening (27 Nov 2026): wait/schedule tools new in 2.1.332 left headless runs idle (M8 day 76)
+    "ScheduleWakeup", "CronCreate", "RemoteTrigger", "Monitor",
 ])
 INFRA_MARKERS = ("usage limit", "session limit", "weekly limit", "rate limit", "hit your", "not logged in", "please run /login", "overloaded", "api error", "credit balance")
 CSV_FIELDS = ["trick", "side", "task", "run", "passed", "grade_reason", "infra_error", "timeout",
@@ -233,6 +238,11 @@ def side_flags(tid: str, side: str, tdir: Path, side_cfg: dict, work: Path):
 
 def call_claude(cmd, work, timeout_s, env_extra=None):
     """One headless call. Returns (json data, timed_out)."""
+    # M9 hardening (27 Nov 2026): a per-run TMPDIR next to the work dir, so parallel runs stop sharing scratch files.
+    # Literal /tmp paths in commands are still shared; the counters flag them.
+    tmp = Path(work).parent / f"{Path(work).name}-tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    env_extra = {"TMPDIR": str(tmp) + "/", **(env_extra or {})}
     try:
         r = subprocess.run(cmd, cwd=work, env=agent_env(env_extra), capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, timeout=timeout_s)
@@ -254,6 +264,20 @@ def call_claude(cmd, work, timeout_s, env_extra=None):
     data = dict(result or {})
     data["_events"] = events
     return data, timed_out
+
+
+def event_span_minutes(events):
+    """First to last event timestamp in minutes (None if fewer than two stamped events)."""
+    from datetime import datetime
+    ts = []
+    for e in events:
+        x = e.get("timestamp")
+        if x:
+            try:
+                ts.append(datetime.fromisoformat(str(x).replace("Z", "+00:00")))
+            except ValueError:
+                pass
+    return round((max(ts) - min(ts)).total_seconds() / 60, 3) if len(ts) > 1 else None
 
 
 def compactions(events):
@@ -387,6 +411,15 @@ def run_one(trick, tid, side, task, n, out_dir, dry):
             data = dict(data); data["attempts"] = attempts
         data["compactions"] = compactions([e for c in calls for e in (c.get("_events") or [])])
         wall = (time.time() - t0) / 60
+        # M9 hardening (27 Nov 2026): runs with background subagents emit several result events and the last one's
+        # duration_ms under-reads the run, so their duration is taken from the first to the last event timestamp.
+        all_ev = [e for c in calls for e in (c.get("_events") or [])]
+        n_results = sum(1 for e in all_ev if e.get("type") == "result")
+        if n_results > len(calls):
+            span = event_span_minutes(all_ev)
+            if span:
+                data = dict(data); data["duration_ms"] = span * 60000; data["duration_from_events"] = True
+        data["result_events"] = n_results
         text = str(data.get("result", "")).lower()
         if data.get("is_error") and (data.get("infra_crash") or any(m in text for m in INFRA_MARKERS) or data.get("terminal_reason") == "api_error"
                                      or str(data.get("api_error_status") or "") in ("429", "500", "502", "503", "529")):
@@ -430,6 +463,7 @@ def run_one(trick, tid, side, task, n, out_dir, dry):
                     w.writeheader()
                 w.writerow(row)
         shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(work.parent / f"{work.name}-tmp", ignore_errors=True)
         (work.parent / f"{work.name}.mcp.json").unlink(missing_ok=True)
     print(f"{'PASS' if passed else 'FAIL'} {side:<7} {task:<20} r{n}  {row.get('duration_min', 0)} min  ${row.get('cost_usd', 0)}  {reason}")
     return {"row": row}
@@ -552,6 +586,7 @@ def run_sequence(trick, tid, side, n, out_dir, dry):
         print(f"{'PASS' if passed else 'FAIL'} {side:<7} {task:<20} r{n} [{pos}/{len(tasks)}]  {row.get('duration_min', 0)} min  ${row.get('cost_usd', 0)}  {reason}")
     if not dry:
         shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(work.parent / f"{work.name}-tmp", ignore_errors=True)
         (work.parent / f"{work.name}.mcp.json").unlink(missing_ok=True)
 
 

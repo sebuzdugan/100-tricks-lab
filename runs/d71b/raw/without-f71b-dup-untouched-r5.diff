@@ -1,0 +1,137 @@
+diff --git a/packages/frai-gate/src/gate/validate.test.ts b/packages/frai-gate/src/gate/validate.test.ts
+index 4a7eff8..381d290 100644
+--- a/packages/frai-gate/src/gate/validate.test.ts
++++ b/packages/frai-gate/src/gate/validate.test.ts
+@@ -188,3 +188,51 @@ describe('validateSpec', () => {
+     ).toBe(true);
+   });
+ });
++
++describe('high-risk sign-off dates', () => {
++  function signedSpec(signoffValue: string) {
++    return validateSpec(
++      fullSpec({
++        tier: `### 5.1 Risk tier
++
++- **Tier**: high
++- **Justification**: Screens job applications automatically.
++- **Sign-off**: ${signoffValue}`
++      })
++    );
++  }
++
++  it.each([
++    ['Priya Natarajan, 2026-03-03', '2026-03-03'],
++    ['Priya Natarajan, 2026/03/03', '2026-03-03'],
++    ['Priya Natarajan, 3 March 2026', '2026-03-03'],
++    ['Priya Natarajan, 3 Mar 2026', '2026-03-03'],
++    ['Priya Natarajan; 3 MARCH 2026.', '2026-03-03'],
++    ['Priya Natarajan, 14 september 2026', '2026-09-14'],
++    ['Ana Pop (Head of Compliance), 29 Feb 2028', '2028-02-29']
++  ])('accepts "%s" as sign-off %s', (value, date) => {
++    const result = signedSpec(value);
++    expect(result.findings.filter((f) => f.checkId === 'risk-tier')).toEqual([]);
++    expect(result.signoff?.date).toBe(date);
++  });
++
++  it('keeps the name intact when it contains commas', () => {
++    const result = signedSpec('Ana Pop, Jr., 3 Mar 2026');
++    expect(result.signoff).toEqual({ name: 'Ana Pop, Jr.', date: '2026-03-03' });
++  });
++
++  it.each([
++    'Priya Natarajan, 2026-02-30',
++    'Priya Natarajan, 31 April 2026',
++    'Priya Natarajan, 29 Feb 2027',
++    'Priya Natarajan, 3 Foo 2026',
++    'Priya Natarajan, 3 March',
++    'Priya Natarajan, March 3, 2026',
++    'Priya Natarajan, 2026-3-3-3'
++  ])('blocks the invalid sign-off "%s"', (value) => {
++    const result = signedSpec(value);
++    expect(result.verdict).toBe('BLOCK');
++    expect(result.signoff).toBeNull();
++    expect(result.findings.some((f) => f.message.includes('sign-off'))).toBe(true);
++  });
++});
+diff --git a/packages/frai-gate/src/gate/validate.ts b/packages/frai-gate/src/gate/validate.ts
+index be2c0d1..a566677 100644
+--- a/packages/frai-gate/src/gate/validate.ts
++++ b/packages/frai-gate/src/gate/validate.ts
+@@ -102,16 +102,71 @@ function readField(text: string, label: RegExp): string | null {
+   return null;
+ }
+ 
++const MONTH_NAMES = [
++  'january', 'february', 'march', 'april', 'may', 'june',
++  'july', 'august', 'september', 'october', 'november', 'december'
++];
++
++/** Maps an English month name (full or three-letter, any case) to 1-12, or null. */
++function monthNumber(name: string): number | null {
++  const lower = name.toLowerCase();
++  const idx = MONTH_NAMES.findIndex((full) =>
++    lower.length === 3 ? full.startsWith(lower) : full === lower
++  );
++  return idx === -1 ? null : idx + 1;
++}
++
+ /**
+- * Reads the risk-tier sign-off field, e.g. `- **Sign-off**: Ana Pop (Head of Compliance), 2026-08-01`.
+- * Returns null when the field is missing, says "not required", or has no name + date.
++ * Parses a sign-off date into ISO `YYYY-MM-DD`. Accepts `2026-03-03`, `2026/03/03`,
++ * `3 March 2026` and `3 Mar 2026`. Returns null for anything else, including dates that
++ * do not exist (e.g. `2026-02-30`, `31 April 2026`).
++ */
++export function parseSignoffDate(raw: string): string | null {
++  const text = raw.trim().replace(/\.$/, '').trim();
++  let year: number;
++  let month: number | null;
++  let day: number;
++  let m = text.match(/^(\d{4})([-/])(\d{1,2})\2(\d{1,2})$/);
++  if (m) {
++    year = Number(m[1]);
++    month = Number(m[3]);
++    day = Number(m[4]);
++  } else if ((m = text.match(/^(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(\d{4})$/))) {
++    day = Number(m[1]);
++    month = monthNumber(m[2]);
++    year = Number(m[3]);
++    if (month === null) return null;
++  } else {
++    return null;
++  }
++  const date = new Date(Date.UTC(year, month - 1, day));
++  if (
++    date.getUTCFullYear() !== year ||
++    date.getUTCMonth() !== month - 1 ||
++    date.getUTCDate() !== day
++  ) {
++    return null;
++  }
++  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
++}
++
++/**
++ * Reads the risk-tier sign-off field, e.g. `- **Sign-off**: Ana Pop (Head of Compliance), 2026-08-01`
++ * or `- **Sign-off**: Priya Natarajan, 3 March 2026`. The name and date are separated by the first
++ * comma or semicolon after which the rest is a valid date.
++ * Returns null when the field is missing, says "not required", or has no name + valid date.
+  */
+ function parseSignoff(body: string): Signoff | null {
+   const value = readField(body, /sign[- ]?off/i);
+   if (!value || /not\s+required/i.test(value)) return null;
+-  const m = value.match(/^(.+?)\s*[,;]\s*(\d{4})-(\d{2})-(\d{2})\.?$/);
+-  if (!m) return null;
+-  return { name: m[1].trim(), date: `${m[2]}-${m[3]}-${m[4]}` };
++  const separator = /\s*[,;]\s*/g;
++  let m: RegExpExecArray | null;
++  while ((m = separator.exec(value)) !== null) {
++    const name = value.slice(0, m.index).trim();
++    const date = parseSignoffDate(value.slice(separator.lastIndex));
++    if (name && date) return { name, date };
++  }
++  return null;
+ }
+ 
+ function answeredText(body: string): string {

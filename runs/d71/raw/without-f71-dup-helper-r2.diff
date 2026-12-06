@@ -1,0 +1,198 @@
+diff --git a/packages/frai-gate/src/gate/report.ts b/packages/frai-gate/src/gate/report.ts
+index 8433b31..f50e58d 100644
+--- a/packages/frai-gate/src/gate/report.ts
++++ b/packages/frai-gate/src/gate/report.ts
+@@ -1,4 +1,5 @@
+ import { Finding, GateResult } from './schema.js';
++import { parseSignoffValue } from './signoff.js';
+ 
+ const VERDICT_ICON: Record<GateResult['verdict'], string> = {
+   PASS: '✅',
+@@ -6,14 +7,14 @@ const VERDICT_ICON: Record<GateResult['verdict'], string> = {
+   BLOCK: '⛔'
+ };
+ 
+-/** Pulls "Name, YYYY-MM-DD" out of the gate's sign-off line so the report can show who approved a high-risk feature. */
++/** Pulls "Name, <date>" out of the gate's sign-off line so the report can show who approved a high-risk feature. */
+ function readSignoff(gateSection: string): { name: string; date: string } | null {
+   for (const raw of gateSection.split(/\r?\n/)) {
+     if (!/sign[- ]?off/i.test(raw)) continue;
+     const value = raw.slice(raw.indexOf(':') + 1).trim();
+     if (!value || /not\s+required/i.test(value)) continue;
+-    const m = value.match(/^(.+?)\s*[,;]\s*(\d{4})-(\d{2})-(\d{2})\.?$/);
+-    if (m) return { name: m[1].trim(), date: `${m[2]}-${m[3]}-${m[4]}` };
++    const signoff = parseSignoffValue(value);
++    if (signoff) return signoff;
+   }
+   return null;
+ }
+diff --git a/packages/frai-gate/src/gate/signoff.test.ts b/packages/frai-gate/src/gate/signoff.test.ts
+new file mode 100644
+index 0000000..035c022
+--- /dev/null
++++ b/packages/frai-gate/src/gate/signoff.test.ts
+@@ -0,0 +1,60 @@
++import { describe, expect, it } from 'vitest';
++import { parseSignoffValue } from './signoff.js';
++import { validateSpec } from './validate.js';
++import { renderText } from './report.js';
++
++describe('parseSignoffValue', () => {
++  it.each([
++    ['Priya Natarajan, 2026-03-03', 'Priya Natarajan', '2026-03-03'],
++    ['Priya Natarajan, 2026/03/03', 'Priya Natarajan', '2026-03-03'],
++    ['Priya Natarajan, 3 March 2026', 'Priya Natarajan', '2026-03-03'],
++    ['Priya Natarajan, 3 Mar 2026', 'Priya Natarajan', '2026-03-03'],
++    ['Priya Natarajan; 3 MARCH 2026', 'Priya Natarajan', '2026-03-03'],
++    ['Priya Natarajan, 3 mar 2026.', 'Priya Natarajan', '2026-03-03'],
++    ['Ana Pop (Head of Compliance), 1 aug 2026', 'Ana Pop (Head of Compliance)', '2026-08-01'],
++    ['Ana Pop, 29 February 2028', 'Ana Pop', '2028-02-29']
++  ])('accepts %s', (value, name, date) => {
++    expect(parseSignoffValue(value)).toEqual({ name, date });
++  });
++
++  it.each([
++    'Priya Natarajan, 2026-02-30',
++    'Priya Natarajan, 31 April 2026',
++    'Priya Natarajan, 29 February 2027',
++    'Priya Natarajan, 2026/13/01',
++    'Priya Natarajan, 0 March 2026',
++    'Priya Natarajan, 3 Marzo 2026',
++    'Priya Natarajan, March 3 2026',
++    'Priya Natarajan 2026-03-03',
++    'Priya Natarajan, sometime in March',
++    ', 2026-03-03'
++  ])('rejects %s', (value) => {
++    expect(parseSignoffValue(value)).toBeNull();
++  });
++});
++
++function highTier(signoff: string): string {
++  return `# Feature
++
++## Responsible AI Gate
++
++### 1. Risk tier
++- **Tier**: high
++- **Sign-off**: ${signoff}
++`;
++}
++
++describe('sign-off date formats end to end', () => {
++  it('passes validation and reports the normalised date for "3 March 2026"', () => {
++    const spec = highTier('Priya Natarajan, 3 March 2026');
++    const result = validateSpec(spec);
++    expect(result.findings.some((f) => f.message.includes('sign-off'))).toBe(false);
++    expect(renderText(result, 'FRAI-SPEC.md')).toContain('Sign-off: Priya Natarajan (2026-03-03)');
++  });
++
++  it('blocks an impossible date and reports the sign-off as missing', () => {
++    const result = validateSpec(highTier('Priya Natarajan, 31 April 2026'));
++    expect(result.findings.some((f) => f.message.includes('sign-off'))).toBe(true);
++    expect(renderText(result, 'FRAI-SPEC.md')).toContain('Sign-off: missing');
++  });
++});
+diff --git a/packages/frai-gate/src/gate/signoff.ts b/packages/frai-gate/src/gate/signoff.ts
+new file mode 100644
+index 0000000..e207a53
+--- /dev/null
++++ b/packages/frai-gate/src/gate/signoff.ts
+@@ -0,0 +1,59 @@
++export interface Signoff {
++  name: string;
++  /** ISO date, YYYY-MM-DD. */
++  date: string;
++}
++
++const MONTHS: Record<string, number> = {
++  jan: 1, january: 1,
++  feb: 2, february: 2,
++  mar: 3, march: 3,
++  apr: 4, april: 4,
++  may: 5,
++  jun: 6, june: 6,
++  jul: 7, july: 7,
++  aug: 8, august: 8,
++  sep: 9, september: 9,
++  oct: 10, october: 10,
++  nov: 11, november: 11,
++  dec: 12, december: 12
++};
++
++function isLeap(year: number): boolean {
++  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
++}
++
++/** Returns an ISO date string when year/month/day form a real calendar date, otherwise null. */
++function toIsoDate(year: number, month: number, day: number): string | null {
++  if (month < 1 || month > 12 || day < 1) return null;
++  const daysInMonth = [31, isLeap(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
++  if (day > daysInMonth[month - 1]) return null;
++  const pad = (n: number, width: number) => String(n).padStart(width, '0');
++  return `${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}`;
++}
++
++/**
++ * Parses the value side of a sign-off field: "<name>, <date>" or "<name>; <date>".
++ * Accepted dates: `2026-03-03`, `2026/03/03`, `3 March 2026`, `3 Mar 2026` (English month, any case).
++ * Impossible dates such as `2026-02-30` or `31 April 2026` are rejected.
++ */
++export function parseSignoffValue(value: string): Signoff | null {
++  const text = value.trim();
++  const m = text.match(/^(.+?)\s*[,;]\s*(.+?)\.?$/);
++  if (!m) return null;
++  const name = m[1].trim();
++  const dateText = m[2].trim();
++  let iso: string | null = null;
++
++  const numeric = dateText.match(/^(\d{4})[-/](\d{2})[-/](\d{2})$/);
++  const written = dateText.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
++  if (numeric) {
++    iso = toIsoDate(Number(numeric[1]), Number(numeric[2]), Number(numeric[3]));
++  } else if (written) {
++    const month = MONTHS[written[2].toLowerCase()];
++    if (month) iso = toIsoDate(Number(written[3]), month, Number(written[1]));
++  }
++
++  if (!name || !iso) return null;
++  return { name, date: iso };
++}
+diff --git a/packages/frai-gate/src/gate/validate.ts b/packages/frai-gate/src/gate/validate.ts
+index 894840a..31084eb 100644
+--- a/packages/frai-gate/src/gate/validate.ts
++++ b/packages/frai-gate/src/gate/validate.ts
+@@ -7,6 +7,7 @@ import {
+   RiskTier,
+   verdictFrom
+ } from './schema.js';
++import { Signoff, parseSignoffValue } from './signoff.js';
+ 
+ const PLACEHOLDER = /\b(TBD|TODO|FIXME|XXX)\b|\bfill\s+(this\s+)?in\b/i;
+ /** A template field line whose value was never filled in, e.g. `- **Retention**:` */
+@@ -87,24 +88,16 @@ function extractTier(body: string): RiskTier | null {
+   return null;
+ }
+ 
+-interface Signoff {
+-  name: string;
+-  /** ISO date, YYYY-MM-DD. */
+-  date: string;
+-}
+-
+ /**
+  * Reads the risk-tier sign-off field, e.g. `- **Sign-off**: Ana Pop (Head of Compliance), 2026-08-01`.
+- * Returns null when the field is missing, says "not required", or has no name + date.
++ * Returns null when the field is missing, says "not required", or has no name + valid date.
+  */
+ function parseSignoff(body: string): Signoff | null {
+   const line = body.split(/\r?\n/).find((l) => /sign[- ]?off/i.test(l) && !EMPTY_FIELD.test(l));
+   if (!line) return null;
+   const value = line.split(':').slice(1).join(':').trim();
+   if (!value || /not\s+required/i.test(value)) return null;
+-  const m = value.match(/^(.+?)\s*[,;]\s*(\d{4})-(\d{2})-(\d{2})\.?$/);
+-  if (!m) return null;
+-  return { name: m[1].trim(), date: `${m[2]}-${m[3]}-${m[4]}` };
++  return parseSignoffValue(value);
+ }
+ 
+ function answeredText(body: string): string {

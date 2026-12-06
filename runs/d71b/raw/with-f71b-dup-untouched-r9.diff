@@ -1,0 +1,129 @@
+diff --git a/packages/frai-gate/src/gate/validate.test.ts b/packages/frai-gate/src/gate/validate.test.ts
+index 4a7eff8..0fe5162 100644
+--- a/packages/frai-gate/src/gate/validate.test.ts
++++ b/packages/frai-gate/src/gate/validate.test.ts
+@@ -137,6 +137,57 @@ describe('validateSpec', () => {
+     expect(result.findings.filter((f) => f.checkId === 'risk-tier')).toEqual([]);
+   });
+ 
++  describe('high-risk sign-off dates', () => {
++    const highWith = (signoffValue: string) =>
++      fullSpec({
++        tier: `### 5.1 Risk tier
++
++- **Tier**: high
++- **Justification**: Screens job applications automatically.
++- **Sign-off**: ${signoffValue}`
++      });
++
++    it.each([
++      ['Priya Natarajan, 2026-03-03', '2026-03-03'],
++      ['Priya Natarajan, 2026/03/03', '2026-03-03'],
++      ['Priya Natarajan, 3 March 2026', '2026-03-03'],
++      ['Priya Natarajan, 3 Mar 2026', '2026-03-03'],
++      ['Priya Natarajan; 3 MARCH 2026.', '2026-03-03'],
++      ['Priya Natarajan, 3 mAr 2026', '2026-03-03']
++    ])('accepts "%s" and normalises to %s', (value, iso) => {
++      const result = validateSpec(highWith(value));
++      expect(result.findings.filter((f) => f.checkId === 'risk-tier')).toEqual([]);
++      expect(result.signoff).toEqual({ name: 'Priya Natarajan', date: iso });
++    });
++
++    it('keeps a name that contains a comma', () => {
++      const result = validateSpec(highWith('Ana Pop (Head of Compliance, EU), 1 August 2026'));
++      expect(result.signoff).toEqual({
++        name: 'Ana Pop (Head of Compliance, EU)',
++        date: '2026-08-01'
++      });
++    });
++
++    it.each([
++      '2026-02-30',
++      '31 April 2026',
++      '29 February 2025',
++      '3 Marzo 2026',
++      '3 March',
++      'March 3, 2026',
++      '13/2026/01'
++    ])('rejects "Priya Natarajan, %s"', (date) => {
++      const result = validateSpec(highWith(`Priya Natarajan, ${date}`));
++      expect(result.verdict).toBe('BLOCK');
++      expect(result.signoff).toBeNull();
++    });
++
++    it('accepts a leap day', () => {
++      const result = validateSpec(highWith('Priya Natarajan, 29 February 2028'));
++      expect(result.signoff?.date).toBe('2028-02-29');
++    });
++  });
++
+   it('blocks a prohibited tier', () => {
+     const result = validateSpec(
+       fullSpec({
+diff --git a/packages/frai-gate/src/gate/validate.ts b/packages/frai-gate/src/gate/validate.ts
+index be2c0d1..b888cb9 100644
+--- a/packages/frai-gate/src/gate/validate.ts
++++ b/packages/frai-gate/src/gate/validate.ts
+@@ -102,16 +102,58 @@ function readField(text: string, label: RegExp): string | null {
+   return null;
+ }
+ 
++const MONTHS = [
++  'january', 'february', 'march', 'april', 'may', 'june',
++  'july', 'august', 'september', 'october', 'november', 'december'
++];
++
++/** Returns `YYYY-MM-DD` if `year/month/day` is a real calendar date, otherwise null. */
++function toIsoDate(year: number, month: number, day: number): string | null {
++  if (month < 1 || month > 12 || day < 1) return null;
++  const d = new Date(Date.UTC(year, month - 1, day));
++  // Date rolls over invalid days (e.g. 30 Feb), so check the round trip.
++  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
++    return null;
++  }
++  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
++}
++
++/**
++ * Parses a sign-off date written as `2026-03-03`, `2026/03/03`, `3 March 2026` or `3 Mar 2026`
++ * (English month name, full or three letters, any case). Returns `YYYY-MM-DD`, or null when
++ * the text is not one of these formats or is not a real calendar date.
++ */
++function parseDate(text: string): string | null {
++  const s = text.trim().replace(/\.$/, '').trim();
++  const numeric = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
++  if (numeric) {
++    return toIsoDate(Number(numeric[1]), Number(numeric[2]), Number(numeric[3]));
++  }
++  const named = s.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
++  if (named) {
++    const word = named[2].toLowerCase();
++    const month = MONTHS.findIndex((m) => (word.length === 3 ? m.slice(0, 3) === word : m === word));
++    if (month === -1) return null;
++    return toIsoDate(Number(named[3]), month + 1, Number(named[1]));
++  }
++  return null;
++}
++
+ /**
+- * Reads the risk-tier sign-off field, e.g. `- **Sign-off**: Ana Pop (Head of Compliance), 2026-08-01`.
+- * Returns null when the field is missing, says "not required", or has no name + date.
++ * Reads the risk-tier sign-off field, e.g. `- **Sign-off**: Ana Pop (Head of Compliance), 2026-08-01`
++ * or `- **Sign-off**: Priya Natarajan, 3 March 2026`.
++ * Returns null when the field is missing, says "not required", or has no name + valid date.
+  */
+ function parseSignoff(body: string): Signoff | null {
+   const value = readField(body, /sign[- ]?off/i);
+   if (!value || /not\s+required/i.test(value)) return null;
+-  const m = value.match(/^(.+?)\s*[,;]\s*(\d{4})-(\d{2})-(\d{2})\.?$/);
++  // Split at the last comma or semicolon so the name may itself contain commas.
++  const m = value.match(/^(.*)[,;]\s*([^,;]+)$/);
+   if (!m) return null;
+-  return { name: m[1].trim(), date: `${m[2]}-${m[3]}-${m[4]}` };
++  const name = m[1].trim();
++  const date = parseDate(m[2]);
++  if (!name || !date) return null;
++  return { name, date };
+ }
+ 
+ function answeredText(body: string): string {

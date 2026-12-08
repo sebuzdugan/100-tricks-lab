@@ -1,0 +1,324 @@
+diff --git a/packages/frai-gate/src/gate/waivers.test.ts b/packages/frai-gate/src/gate/waivers.test.ts
+new file mode 100644
+index 0000000..d244f0a
+--- /dev/null
++++ b/packages/frai-gate/src/gate/waivers.test.ts
+@@ -0,0 +1,192 @@
++import { afterEach, beforeEach, describe, expect, it } from 'vitest';
++import fs from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import { setLogSink } from '../logging/logger.js';
++import { applyWaivers, loadWaivers, type Waiver } from './waivers.js';
++import type { GateResult } from './schema.js';
++
++let dir: string;
++let logLines: string[];
++let restoreSink: ReturnType<typeof setLogSink>;
++
++beforeEach(async () => {
++  dir = await fs.mkdtemp(path.join(os.tmpdir(), 'frai-waivers-'));
++  logLines = [];
++  restoreSink = setLogSink((line) => logLines.push(line));
++});
++
++afterEach(async () => {
++  setLogSink(restoreSink);
++  await fs.rm(dir, { recursive: true, force: true });
++});
++
++async function writeWaiverFile(content: string): Promise<string> {
++  const file = path.join(dir, 'waivers.json');
++  await fs.writeFile(file, content, 'utf8');
++  return file;
++}
++
++function warnOnly(): GateResult {
++  return {
++    verdict: 'WARN',
++    tier: 'limited',
++    gateSection: '## Responsible AI Gate',
++    findings: [
++      {
++        checkId: 'evaluation',
++        severity: 'warn',
++        message: '"Evaluation plan" has no numeric threshold.',
++        source: 'validator'
++      }
++    ]
++  };
++}
++
++describe('loadWaivers', () => {
++  it('returns an empty list when the file is missing', async () => {
++    await expect(loadWaivers(path.join(dir, 'missing.json'))).resolves.toEqual([]);
++  });
++
++  it('reads checkId, reason and expires', async () => {
++    const file = await writeWaiverFile(
++      JSON.stringify({
++        waivers: [{ checkId: 'evaluation', reason: 'thresholds agreed in Q1 review', expires: '2026-12-31' }]
++      })
++    );
++    await expect(loadWaivers(file)).resolves.toEqual([
++      { checkId: 'evaluation', reason: 'thresholds agreed in Q1 review', expires: '2026-12-31' }
++    ]);
++  });
++
++  it('rejects invalid JSON with WAIVER_INVALID', async () => {
++    const file = await writeWaiverFile('{ not json');
++    await expect(loadWaivers(file)).rejects.toMatchObject({ name: 'GateError', code: 'WAIVER_INVALID' });
++  });
++
++  it('rejects a file without a waivers array', async () => {
++    const file = await writeWaiverFile(JSON.stringify({ waiver: [] }));
++    await expect(loadWaivers(file)).rejects.toMatchObject({ code: 'WAIVER_INVALID' });
++  });
++
++  it('rejects a top-level array or null', async () => {
++    const asArray = await writeWaiverFile(JSON.stringify([]));
++    await expect(loadWaivers(asArray)).rejects.toMatchObject({ code: 'WAIVER_INVALID' });
++    const asNull = await writeWaiverFile('null');
++    await expect(loadWaivers(asNull)).rejects.toMatchObject({ code: 'WAIVER_INVALID' });
++  });
++
++  it.each(['checkId', 'reason', 'expires'])('rejects a waiver missing %s', async (key) => {
++    const waiver: Record<string, string> = {
++      checkId: 'evaluation',
++      reason: 'agreed',
++      expires: '2026-12-31'
++    };
++    delete waiver[key];
++    const file = await writeWaiverFile(JSON.stringify({ waivers: [waiver] }));
++    await expect(loadWaivers(file)).rejects.toMatchObject({ code: 'WAIVER_INVALID' });
++  });
++
++  it('rejects an empty or whitespace-only field', async () => {
++    const file = await writeWaiverFile(
++      JSON.stringify({ waivers: [{ checkId: '  ', reason: 'agreed', expires: '2026-12-31' }] })
++    );
++    await expect(loadWaivers(file)).rejects.toMatchObject({ code: 'WAIVER_INVALID' });
++  });
++
++  it.each(['2026-02-30', '2026-13-01', '2026-1-5', '31-12-2026', '2026-12-31T00:00:00Z', 'soon'])(
++    'rejects expires "%s"',
++    async (expires) => {
++      const file = await writeWaiverFile(
++        JSON.stringify({ waivers: [{ checkId: 'evaluation', reason: 'agreed', expires }] })
++      );
++      await expect(loadWaivers(file)).rejects.toMatchObject({ code: 'WAIVER_INVALID' });
++    }
++  );
++
++  it('accepts a leap day', async () => {
++    const file = await writeWaiverFile(
++      JSON.stringify({ waivers: [{ checkId: 'evaluation', reason: 'agreed', expires: '2028-02-29' }] })
++    );
++    await expect(loadWaivers(file)).resolves.toHaveLength(1);
++  });
++});
++
++describe('applyWaivers', () => {
++  const waiver: Waiver = { checkId: 'evaluation', reason: 'agreed', expires: '2026-12-31' };
++
++  it('removes an active warn finding and recomputes the verdict', () => {
++    const result = applyWaivers(warnOnly(), [waiver], new Date('2026-06-01T12:00:00Z'));
++    expect(result.findings).toEqual([]);
++    expect(result.verdict).toBe('PASS');
++    expect(result.tier).toBe('limited');
++    expect(result.gateSection).toBe('## Responsible AI Gate');
++  });
++
++  it('keeps the waiver active through the end of its expires day (UTC)', () => {
++    const result = applyWaivers(warnOnly(), [waiver], new Date('2026-12-31T23:59:59Z'));
++    expect(result.verdict).toBe('PASS');
++  });
++
++  it('stops waiving on the day after expires', () => {
++    const input = warnOnly();
++    const result = applyWaivers(input, [waiver], new Date('2027-01-01T00:00:00Z'));
++    expect(result.findings).toEqual(input.findings);
++    expect(result.verdict).toBe('WARN');
++  });
++
++  it('never waives block findings', () => {
++    const input: GateResult = {
++      verdict: 'BLOCK',
++      tier: 'high',
++      gateSection: null,
++      findings: [
++        { checkId: 'evaluation', severity: 'block', message: 'Missing', source: 'validator' },
++        { checkId: 'evaluation', severity: 'warn', message: 'No numbers', source: 'validator' }
++      ]
++    };
++    const result = applyWaivers(input, [waiver], new Date('2026-06-01T00:00:00Z'));
++    expect(result.findings.map((f) => f.severity)).toEqual(['block']);
++    expect(result.verdict).toBe('BLOCK');
++  });
++
++  it('keeps warnings for other checks and downgrades to WARN accordingly', () => {
++    const input: GateResult = {
++      verdict: 'WARN',
++      tier: 'limited',
++      gateSection: null,
++      findings: [
++        { checkId: 'evaluation', severity: 'warn', message: 'No numbers', source: 'validator' },
++        { checkId: 'monitoring', severity: 'warn', message: 'No numbers', source: 'validator' }
++      ]
++    };
++    const result = applyWaivers(input, [waiver], new Date('2026-06-01T00:00:00Z'));
++    expect(result.findings.map((f) => f.checkId)).toEqual(['monitoring']);
++    expect(result.verdict).toBe('WARN');
++  });
++
++  it('does not mutate the input result', () => {
++    const input = warnOnly();
++    const snapshot = structuredClone(input);
++    const result = applyWaivers(input, [waiver], new Date('2026-06-01T00:00:00Z'));
++    expect(input).toEqual(snapshot);
++    expect(result).not.toBe(input);
++    expect(result.findings).not.toBe(input.findings);
++  });
++
++  it('logs a warning for each expired waiver that matches a finding', () => {
++    const expired: Waiver = { checkId: 'evaluation', reason: 'old', expires: '2026-01-01' };
++    const unmatched: Waiver = { checkId: 'bias', reason: 'old', expires: '2026-01-01' };
++    const result = applyWaivers(warnOnly(), [expired, unmatched], new Date('2026-06-01T00:00:00Z'));
++    expect(result.verdict).toBe('WARN');
++    const warnings = logLines.filter((line) => line.startsWith('warn frai-gate:waivers'));
++    expect(warnings).toHaveLength(1);
++    expect(warnings[0]).toContain('"checkId":"evaluation"');
++  });
++
++  it('defaults today to the current date', () => {
++    const expired: Waiver = { checkId: 'evaluation', reason: 'old', expires: '2000-01-01' };
++    const result = applyWaivers(warnOnly(), [expired]);
++    expect(result.verdict).toBe('WARN');
++  });
++});
+diff --git a/packages/frai-gate/src/gate/waivers.ts b/packages/frai-gate/src/gate/waivers.ts
+new file mode 100644
+index 0000000..d3f8f88
+--- /dev/null
++++ b/packages/frai-gate/src/gate/waivers.ts
+@@ -0,0 +1,109 @@
++import fs from 'node:fs/promises';
++import { GateError } from '../errors/gate-error.js';
++import { createLogger } from '../logging/logger.js';
++import { Finding, GateResult, verdictFrom } from './schema.js';
++
++const logger = createLogger('waivers');
++
++/** Accepts one gate check's warning until the end of `expires` (UTC). Blocking findings cannot be waived. */
++export interface Waiver {
++  checkId: string;
++  reason: string;
++  /** Calendar date, `YYYY-MM-DD`. */
++  expires: string;
++}
++
++const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
++
++function isRealDate(value: string): boolean {
++  if (!DATE_PATTERN.test(value)) return false;
++  const parsed = new Date(`${value}T00:00:00Z`);
++  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
++}
++
++function invalid(filePath: string, detail: string): GateError {
++  return new GateError('WAIVER_INVALID', `${filePath}: ${detail}`);
++}
++
++function parseWaiver(filePath: string, entry: unknown, index: number): Waiver {
++  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
++    throw invalid(filePath, `waivers[${index}] must be an object`);
++  }
++  const input = entry as Record<string, unknown>;
++  for (const key of ['checkId', 'reason', 'expires'] as const) {
++    const value = input[key];
++    if (typeof value !== 'string' || value.trim() === '') {
++      throw invalid(filePath, `waivers[${index}].${key} must be a non-empty string`);
++    }
++  }
++  const expires = input.expires as string;
++  if (!isRealDate(expires)) {
++    throw invalid(filePath, `waivers[${index}].expires must be a real date (YYYY-MM-DD), got "${expires}"`);
++  }
++  return {
++    checkId: input.checkId as string,
++    reason: input.reason as string,
++    expires
++  };
++}
++
++/**
++ * Loads a waiver file. A missing file means no waivers; anything malformed is a GateError('WAIVER_INVALID').
++ */
++export async function loadWaivers(filePath: string): Promise<Waiver[]> {
++  let raw: string;
++  try {
++    raw = await fs.readFile(filePath, 'utf8');
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
++      logger.debug('no waiver file, no waivers apply', { filePath });
++      return [];
++    }
++    throw new GateError('WAIVER_INVALID', `Cannot read ${filePath}`, { cause: error });
++  }
++
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(raw);
++  } catch (error) {
++    throw new GateError('WAIVER_INVALID', `${filePath} is not valid JSON`, { cause: error });
++  }
++  const waivers = (parsed as { waivers?: unknown } | null)?.waivers;
++  if (typeof parsed !== 'object' || parsed === null || !Array.isArray(waivers)) {
++    throw invalid(filePath, 'must contain a "waivers" array');
++  }
++  return waivers.map((entry, index) => parseWaiver(filePath, entry, index));
++}
++
++/** UTC calendar date of `date`, `YYYY-MM-DD`. */
++function utcDay(date: Date): string {
++  return date.toISOString().slice(0, 10);
++}
++
++/**
++ * Returns a new GateResult with warn findings removed when an active waiver covers their checkId.
++ * The verdict is recomputed; the input is not mutated.
++ */
++export function applyWaivers(result: GateResult, waivers: Waiver[], today: Date = new Date()): GateResult {
++  const day = utcDay(today);
++  const active = new Set<string>();
++
++  for (const waiver of waivers) {
++    const expired = day > waiver.expires;
++    if (expired) {
++      if (result.findings.some((f) => f.checkId === waiver.checkId)) {
++        logger.warn('waiver expired, its findings are no longer waived', {
++          checkId: waiver.checkId,
++          expires: waiver.expires
++        });
++      }
++      continue;
++    }
++    active.add(waiver.checkId);
++  }
++
++  const findings: Finding[] = result.findings.filter(
++    (f) => !(f.severity === 'warn' && active.has(f.checkId))
++  );
++  return { ...result, verdict: verdictFrom(findings), findings };
++}
+diff --git a/packages/frai-gate/src/index.ts b/packages/frai-gate/src/index.ts
+index 5d06b7c..c0b14ab 100644
+--- a/packages/frai-gate/src/index.ts
++++ b/packages/frai-gate/src/index.ts
+@@ -1,5 +1,6 @@
+ export { validateSpec, extractGateSection } from './gate/validate.js';
+ export { renderText, renderJson } from './gate/report.js';
++export { loadWaivers, applyWaivers, type Waiver } from './gate/waivers.js';
+ export { draftGateSection, smartReview } from './pipeline/agent.js';
+ export {
+   GATE_CHECKS,

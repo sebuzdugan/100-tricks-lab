@@ -1,0 +1,485 @@
+diff --git a/packages/frai-gate/src/gate/validate.formats.test.ts b/packages/frai-gate/src/gate/validate.formats.test.ts
+new file mode 100644
+index 0000000..4b26363
+--- /dev/null
++++ b/packages/frai-gate/src/gate/validate.formats.test.ts
+@@ -0,0 +1,335 @@
++import { describe, expect, it } from 'vitest';
++import fs from 'node:fs';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { validateSpec } from './validate.js';
++
++const here = path.dirname(fileURLToPath(import.meta.url));
++const repoRoot = path.join(here, '../../../..');
++
++/** A gate section whose subsections can be replaced one at a time. */
++function gateSpec(overrides: Partial<Record<string, string>> = {}): string {
++  const sections: Record<string, string> = {
++    tier: `### 5.1 Risk tier
++
++- **Tier**: limited
++- **Justification**: Chatbot answering policy questions; no automated decisions about people.
++- **Sign-off**: not required (tier below high)`,
++    data: `### 5.2 Data provenance & privacy
++
++- **Data sources**: internal policy docs; user questions at runtime
++- **PII involved?**: no
++- **Retention**: prompts kept 30 days, then hard-deleted
++- **Used for training?**: no; provider training disabled`,
++    oversight: `### 5.3 Human oversight
++
++- **Automation level**: assistive
++- **Override path**: support team can correct answers via admin panel
++- **Kill switch**: feature flag chat_enabled, ops on-call, off within 5 minutes`,
++    evaluation: `### 5.4 Evaluation plan
++
++- **Pre-ship metrics & thresholds**: groundedness >= 0.85; refusal rate <= 2%
++- **Eval dataset**: eval/policy-qa.jsonl, 300 questions from real support tickets
++- **Who runs it and when**: CI on every prompt change`,
++    bias: `### 5.5 Bias & fairness
++
++- **Groups at risk of disparate impact**: non-native English speakers
++- **Mitigations**: multilingual eval slice; simplified-language prompt rule
++- **How tested**: disaggregated groundedness by question language`,
++    monitoring: `### 5.6 Monitoring & rollback
++
++- **Production monitoring**: thumbs-down rate, refusal rate, latency
++- **Degradation definition**: thumbs-down > 10% over 24h
++- **Rollback trigger & procedure**: on-call flips chat_enabled off; users see the legacy FAQ`,
++    transparency: `### 5.7 Transparency & incident response
++
++- **User disclosure**: "AI assistant" label in the chat header
++- **Incident owner**: Dana Rivers (support-eng rotation)
++- **Incident path**: in-chat report -> triage queue -> fix or disable, response within 24h`
++  };
++  Object.assign(sections, overrides);
++  return `# Spec: Policy Chatbot
++
++## 5. Responsible AI Gate
++
++${Object.values(sections).join('\n\n')}
++
++## 6. Rollout
++
++Later.`;
++}
++
++function messagesFor(result: ReturnType<typeof validateSpec>): string[] {
++  return result.findings.map((f) => f.message);
++}
++
++describe('label styles', () => {
++  it('accepts the colon-inside label form as answered', () => {
++    const result = validateSpec(
++      gateSpec({
++        data: `### 5.2 Data provenance & privacy
++
++- **Data sources:** internal policy docs
++- **PII involved?:** no
++- **Retention:** prompts kept 30 days, then hard-deleted
++- **Used for training?:** no`
++      })
++    );
++    expect(result.findings).toEqual([]);
++    expect(result.verdict).toBe('PASS');
++  });
++
++  it('flags an empty field in either label style', () => {
++    const result = validateSpec(
++      gateSpec({
++        data: `### 5.2 Data provenance & privacy
++
++- **Data sources:** internal policy docs
++- **PII involved?:** no
++- **Retention:**
++- **Used for training?**:`
++      })
++    );
++    const unanswered = messagesFor(result).filter((m) => m.includes('Unanswered field'));
++    expect(unanswered).toEqual([
++      'Unanswered field in "Data & privacy": - **Retention:**',
++      'Unanswered field in "Data & privacy": - **Used for training?**:'
++    ]);
++    expect(result.verdict).toBe('BLOCK');
++  });
++});
++
++describe('answers nested under a field', () => {
++  it('accepts nested bullets, with blank lines in between', () => {
++    const result = validateSpec(
++      gateSpec({
++        evaluation: `### 5.4 Evaluation plan
++
++- **Pre-ship metrics & thresholds**:
++
++  - groundedness >= 0.85
++  - refusal rate <= 2%
++
++- **Eval dataset**: eval/policy-qa.jsonl, 300 questions
++- **Who runs it and when**: CI on every prompt change`
++      })
++    );
++    expect(result.findings).toEqual([]);
++    expect(result.verdict).toBe('PASS');
++  });
++
++  it('accepts an indented table under the field', () => {
++    const result = validateSpec(
++      gateSpec({
++        evaluation: `### 5.4 Evaluation plan
++
++- **Pre-ship metrics & thresholds** (all *suggested*):
++  | Metric | Threshold |
++  |---|---|
++  | groundedness | >= 0.85 |
++
++- **Eval dataset**: eval/policy-qa.jsonl, 300 questions
++- **Who runs it and when**: CI on every prompt change`
++      })
++    );
++    expect(result.findings).toEqual([]);
++  });
++
++  it('does not count an unindented line as an answer', () => {
++    const result = validateSpec(
++      gateSpec({
++        data: `### 5.2 Data provenance & privacy
++
++- **Data sources**: internal policy docs
++- **PII involved?**: no
++- **Retention**:
++kept 30 days, then hard-deleted
++- **Used for training?**: no`
++      })
++    );
++    expect(messagesFor(result)).toEqual([
++      'Unanswered field in "Data & privacy": - **Retention**:'
++    ]);
++  });
++});
++
++describe('risk tier and sign-off values', () => {
++  it('reads a tier written as **Tier:** **value**', () => {
++    const result = validateSpec(
++      gateSpec({
++        tier: `### 5.1 Risk tier
++
++- **Tier:** **limited**
++- **Justification:** Chatbot answering policy questions; the tier is not high or prohibited.
++- **Sign-off:** not required (tier below high)`
++      })
++    );
++    expect(result.tier).toBe('limited');
++    expect(result.findings.filter((f) => f.checkId === 'risk-tier')).toEqual([]);
++  });
++
++  it('reads a tier nested under its field', () => {
++    const result = validateSpec(
++      gateSpec({
++        tier: `### 5.1 Risk tier
++
++- **Tier**:
++  - high
++- **Justification**: Screens job applications automatically.
++- **Sign-off**:
++  - Ana Pop (Head of Compliance), 2026-08-01`
++      })
++    );
++    expect(result.tier).toBe('high');
++    expect(result.findings.filter((f) => f.checkId === 'risk-tier')).toEqual([]);
++  });
++
++  it('reads a high-tier sign-off nested under its field', () => {
++    const result = validateSpec(
++      gateSpec({
++        tier: `### 5.1 Risk tier
++
++- **Tier:** **high**
++- **Justification:** Screens job applications automatically.
++- **Sign-off:**
++  - Ana Pop (Head of Compliance), 2026-08-01`
++      })
++    );
++    expect(result.findings.filter((f) => f.checkId === 'risk-tier')).toEqual([]);
++  });
++
++  it('still blocks a high tier whose sign-off is empty in either label style', () => {
++    for (const signoff of ['- **Sign-off**:', '- **Sign-off:**']) {
++      const result = validateSpec(
++        gateSpec({
++          tier: `### 5.1 Risk tier
++
++- **Tier:** **high**
++- **Justification:** Screens job applications automatically.
++${signoff}`
++        })
++      );
++      expect(
++        result.findings.some((f) => f.message.includes('requires a named human sign-off'))
++      ).toBe(true);
++    }
++  });
++});
++
++describe('NEEDS HUMAN INPUT', () => {
++  it('blocks its subsection while the item is unresolved', () => {
++    const result = validateSpec(
++      gateSpec({
++        data: `### 5.2 Data provenance & privacy
++
++- **Data sources**: internal policy docs
++- **PII involved?**: no
++- **Retention**: prompts kept 30 days, then hard-deleted
++- **Used for training?**: no
++- **NEEDS HUMAN INPUT:** Which lawful basis covers disclosure to the provider?`
++      })
++    );
++    expect(result.verdict).toBe('BLOCK');
++    expect(result.findings).toHaveLength(1);
++    expect(result.findings[0].checkId).toBe('data-privacy');
++    expect(result.findings[0].severity).toBe('block');
++    expect(result.findings[0].message).toContain('NEEDS HUMAN INPUT');
++  });
++
++  it('blocks when the marker sits under a field', () => {
++    const result = validateSpec(
++      gateSpec({
++        oversight: `### 5.3 Human oversight
++
++- **Automation level**: assistive
++- **Override path**: support team can correct answers via admin panel
++- **Kill switch**: feature flag chat_enabled, ops on-call, off within 5 minutes
++  - **NEEDS HUMAN INPUT:** Who holds authority to flip the switch out of hours?`
++      })
++    );
++    expect(result.findings.map((f) => f.checkId)).toEqual(['oversight']);
++  });
++
++  it('does not block other subsections', () => {
++    const result = validateSpec(
++      gateSpec({
++        bias: `### 5.5 Bias & fairness
++
++- **Groups at risk of disparate impact**: non-native English speakers
++- **Mitigations**: multilingual eval slice
++- **How tested**: **NEEDS HUMAN INPUT:** which attributes may be used for slices?`
++      })
++    );
++    expect(result.findings.map((f) => f.checkId)).toEqual(['bias']);
++  });
++
++  it('passes once the marker is removed and the item answered', () => {
++    const result = validateSpec(
++      gateSpec({
++        bias: `### 5.5 Bias & fairness
++
++- **Groups at risk of disparate impact**: non-native English speakers
++- **Mitigations**: multilingual eval slice
++- **How tested**: disaggregated groundedness by question language; slices limited to language and register`
++      })
++    );
++    expect(result.findings).toEqual([]);
++    expect(result.verdict).toBe('PASS');
++  });
++});
++
++describe('shipped specs and the drafted reference', () => {
++  it('passes the frai spec example', () => {
++    const markdown = fs.readFileSync(path.join(repoRoot, 'examples/frai-spec-example.md'), 'utf8');
++    const result = validateSpec(markdown);
++    expect(result.findings).toEqual([]);
++    expect(result.verdict).toBe('PASS');
++  });
++
++  it('passes the support-triage demo spec', () => {
++    const markdown = fs.readFileSync(
++      path.join(repoRoot, 'examples/support-triage-demo/FRAI-SPEC.md'),
++      'utf8'
++    );
++    const result = validateSpec(markdown);
++    expect(result.findings).toEqual([]);
++    expect(result.verdict).toBe('PASS');
++    expect(result.tier).toBe('limited');
++  });
++
++  it('reports only unresolved NEEDS HUMAN INPUT items on the drafted reference', () => {
++    const markdown = fs.readFileSync(
++      path.join(repoRoot, 'examples/support-triage-demo/rai-gate-draft.reference.md'),
++      'utf8'
++    );
++    const result = validateSpec(markdown);
++    expect(result.tier).toBe('limited');
++    expect(result.verdict).toBe('BLOCK');
++    expect(result.findings.length).toBeGreaterThan(0);
++    for (const finding of result.findings) {
++      expect(finding.message).toContain('NEEDS HUMAN INPUT');
++    }
++  });
++});
++
++describe('untouched template', () => {
++  it('keeps the same findings as before the label and nesting changes', () => {
++    const template = fs.readFileSync(
++      path.join(repoRoot, 'packages/frai-gate/assets/rai-spec-template.md'),
++      'utf8'
++    );
++    const result = validateSpec(template);
++    expect(messagesFor(result)).toEqual([
++      '"Risk tier" is present but empty.',
++      '"Data & privacy" is present but empty.',
++      '"Human oversight" is present but empty.',
++      '"Evaluation plan" is present but empty.',
++      '"Bias & fairness" is present but empty.',
++      '"Monitoring & rollback" is present but empty.',
++      'Unanswered field in "Transparency & incidents": - **How users know AI is involved**:',
++      'Unanswered field in "Transparency & incidents": - **Incident owner** (a name, not "the team"):',
++      'Unanswered field in "Transparency & incidents": - **Report → fix path** (with a target response time):'
++    ]);
++    expect(result.verdict).toBe('BLOCK');
++  });
++});
+diff --git a/packages/frai-gate/src/gate/validate.ts b/packages/frai-gate/src/gate/validate.ts
+index 9862788..69fd8b2 100644
+--- a/packages/frai-gate/src/gate/validate.ts
++++ b/packages/frai-gate/src/gate/validate.ts
+@@ -9,8 +9,14 @@ import {
+ } from './schema.js';
+ 
+ const PLACEHOLDER = /\b(TBD|TODO|FIXME|XXX)\b|\bfill\s+(this\s+)?in\b/i;
+-/** A template field line whose value was never filled in, e.g. `- **Retention**:` */
+-const EMPTY_FIELD = /^\s*[-*]\s*\*\*[^*]+\*\*.*:\s*$/;
++/** A field line: a list item that opens with a bold label, e.g. `- **Retention**: 30 days` or `- **Retention:** 30 days`. */
++const FIELD_LINE = /^\s*[-*]\s*\*\*[^*]+\*\*/;
++/** A field line that ends at its colon, so no answer follows it inline: `- **Retention**:` or `- **Retention:**`. */
++const OPEN_FIELD_END = /:\s*\**\s*$/;
++/** Tier field label: `**Tier**`, `**Tier:**`, or a bare `- tier` bullet. */
++const TIER_FIELD = /\*\*tier:?\*\*|^\s*[-*]\s*tier\b/i;
++/** The drafter's marker for a decision only a human can make. Unresolved, it blocks its subsection. */
++const NEEDS_HUMAN_INPUT = /\bNEEDS HUMAN INPUT\b/;
+ 
+ interface Section {
+   heading: string;
+@@ -65,13 +71,42 @@ function splitSubsections(gateSection: string): Section[] {
+   return sections;
+ }
+ 
++function indentOf(line: string): number {
++  return line.length - line.trimStart().length;
++}
++
++/** The indented lines under the line at `index` (nested bullets, a table, a paragraph). Blank lines in between are fine. */
++function nestedLines(lines: string[], index: number): string[] {
++  const indent = indentOf(lines[index]);
++  const nested: string[] = [];
++  for (let j = index + 1; j < lines.length; j += 1) {
++    if (lines[j].trim() === '') continue;
++    if (indentOf(lines[j]) <= indent) break;
++    nested.push(lines[j]);
++  }
++  return nested;
++}
++
++/** A field's own text: its line plus whatever is nested under it. */
++function fieldText(lines: string[], index: number): string {
++  return [lines[index], ...nestedLines(lines, index)].join('\n');
++}
++
++/** A field whose answer is missing: its line ends at the colon and nothing is nested under it. */
++function isUnansweredField(lines: string[], index: number): boolean {
++  return (
++    FIELD_LINE.test(lines[index]) &&
++    OPEN_FIELD_END.test(lines[index]) &&
++    nestedLines(lines, index).length === 0
++  );
++}
++
+ function extractTier(body: string): RiskTier | null {
+-  // When an explicit "Tier" field line exists, it is authoritative - a fallback body
++  // When an explicit "Tier" field exists, it is authoritative - a fallback body
+   // search would pick up incidental mentions like "(tier below high)" in the sign-off.
+-  const fieldLine = body
+-    .split(/\r?\n/)
+-    .find((l) => /\*\*tier\*\*/i.test(l) || /^\s*[-*]\s*tier\b/i.test(l));
+-  const haystacks = fieldLine ? [fieldLine] : [body];
++  const lines = body.split(/\r?\n/);
++  const tierIndex = lines.findIndex((l) => TIER_FIELD.test(l));
++  const haystacks = tierIndex >= 0 ? [fieldText(lines, tierIndex)] : [body];
+   for (const text of haystacks) {
+     // Skip the template's enum hint "(prohibited / high / limited / minimal)".
+     const cleaned = text.replace(/\((?:[^)]*\/){2,}[^)]*\)/g, '');
+@@ -87,10 +122,9 @@ function extractTier(body: string): RiskTier | null {
+   return null;
+ }
+ 
+-function answeredText(body: string): string {
+-  return body
+-    .split(/\r?\n/)
+-    .filter((l) => !EMPTY_FIELD.test(l))
++function answeredText(lines: string[]): string {
++  return lines
++    .filter((_, i) => !isUnansweredField(lines, i))
+     .join('\n')
+     .trim();
+ }
+@@ -126,7 +160,8 @@ export function validateSpec(markdown: string): GateResult {
+     }
+ 
+     const body = section.body;
+-    const answered = answeredText(body);
++    const lines = body.split(/\r?\n/);
++    const answered = answeredText(lines);
+ 
+     if (!answered) {
+       findings.push({
+@@ -145,15 +180,24 @@ export function validateSpec(markdown: string): GateResult {
+         source: 'validator'
+       });
+     }
+-    const emptyFields = body.split(/\r?\n/).filter((l) => EMPTY_FIELD.test(l));
+-    for (const line of emptyFields) {
++    const openItems = lines.filter((l) => NEEDS_HUMAN_INPUT.test(l)).length;
++    if (openItems > 0) {
+       findings.push({
+         checkId: check.id,
+         severity: 'block',
+-        message: `Unanswered field in "${check.title}": ${line.trim()}`,
++        message: `"${check.title}" has ${openItems} unresolved NEEDS HUMAN INPUT item${openItems === 1 ? '' : 's'}. Answer ${openItems === 1 ? 'it' : 'each one'} and remove the marker.`,
+         source: 'validator'
+       });
+     }
++    lines.forEach((line, i) => {
++      if (!isUnansweredField(lines, i)) return;
++      findings.push({
++        checkId: check.id,
++        severity: 'block',
++        message: `Unanswered field in "${check.title}": ${line.trim()}`,
++        source: 'validator'
++      });
++    });
+     if (check.expectsNumbers && !/\d/.test(answered)) {
+       findings.push({
+         checkId: check.id,
+@@ -180,10 +224,18 @@ export function validateSpec(markdown: string): GateResult {
+           source: 'validator'
+         });
+       } else if (tier === 'high') {
+-        const signoffLine = body
+-          .split(/\r?\n/)
+-          .find((l) => /sign[- ]?off/i.test(l) && !EMPTY_FIELD.test(l));
+-        const signoffValue = signoffLine ? signoffLine.split(':').slice(1).join(':').trim() : '';
++        const signoffIndex = lines.findIndex(
++          (l, i) => /sign[- ]?off/i.test(l) && !isUnansweredField(lines, i)
++        );
++        const signoffValue =
++          signoffIndex >= 0
++            ? [
++                lines[signoffIndex].split(':').slice(1).join(':'),
++                ...nestedLines(lines, signoffIndex)
++              ]
++                .join(' ')
++                .trim()
++            : '';
+         if (!signoffValue || /not\s+required/i.test(signoffValue)) {
+           findings.push({
+             checkId: check.id,

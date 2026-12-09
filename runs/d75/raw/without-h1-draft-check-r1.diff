@@ -1,0 +1,223 @@
+diff --git a/packages/frai-gate/src/gate/validate.ts b/packages/frai-gate/src/gate/validate.ts
+index 9862788..5a1a3df 100644
+--- a/packages/frai-gate/src/gate/validate.ts
++++ b/packages/frai-gate/src/gate/validate.ts
+@@ -9,14 +9,34 @@ import {
+ } from './schema.js';
+ 
+ const PLACEHOLDER = /\b(TBD|TODO|FIXME|XXX)\b|\bfill\s+(this\s+)?in\b/i;
+-/** A template field line whose value was never filled in, e.g. `- **Retention**:` */
+-const EMPTY_FIELD = /^\s*[-*]\s*\*\*[^*]+\*\*.*:\s*$/;
++/** An item the drafter could not answer from the code; it must be resolved by a human. */
++const NEEDS_HUMAN_INPUT = /NEEDS HUMAN INPUT/g;
++/**
++ * A bold-labelled field line. Both label styles are accepted:
++ * `- **Retention**: 30 days` and `- **Retention:** 30 days`.
++ */
++const FIELD_LINE = /^(\s*)[-*]\s+\*\*([^*]+?)\*\*(.*)$/;
+ 
+ interface Section {
+   heading: string;
+   body: string;
+ }
+ 
++interface Field {
++  /** Label without its trailing colon, e.g. `Retention`. */
++  label: string;
++  /** The field's header line exactly as written (used in findings). */
++  line: string;
++  /** Answer written on the header line itself. */
++  value: string;
++  /** Indented lines beneath the header (nested bullets, tables, paragraphs). */
++  continuation: string[];
++  /** True when neither the header line nor the indented lines hold an answer. */
++  empty: boolean;
++  /** Index of the header line within the subsection body. */
++  index: number;
++}
++
+ function stripComments(markdown: string): string {
+   return markdown.replace(/<!--[\s\S]*?-->/g, '');
+ }
+@@ -65,32 +85,105 @@ function splitSubsections(gateSection: string): Section[] {
+   return sections;
+ }
+ 
+-function extractTier(body: string): RiskTier | null {
+-  // When an explicit "Tier" field line exists, it is authoritative - a fallback body
+-  // search would pick up incidental mentions like "(tier below high)" in the sign-off.
+-  const fieldLine = body
+-    .split(/\r?\n/)
+-    .find((l) => /\*\*tier\*\*/i.test(l) || /^\s*[-*]\s*tier\b/i.test(l));
+-  const haystacks = fieldLine ? [fieldLine] : [body];
+-  for (const text of haystacks) {
+-    // Skip the template's enum hint "(prohibited / high / limited / minimal)".
+-    const cleaned = text.replace(/\((?:[^)]*\/){2,}[^)]*\)/g, '');
+-    const found = RISK_TIERS.filter((t) => new RegExp(`\\b${t}\\b`, 'i').test(cleaned));
+-    if (found.length === 1) return found[0];
+-    if (found.length > 1) {
+-      // Ambiguous mention; prefer the value after a colon on the field line.
+-      const afterColon = cleaned.split(':').slice(1).join(':');
+-      const inValue = RISK_TIERS.filter((t) => new RegExp(`\\b${t}\\b`, 'i').test(afterColon));
+-      if (inValue.length === 1) return inValue[0];
+-    }
++function leadingWhitespace(line: string): number {
++  return line.length - line.trimStart().length;
++}
++
++/**
++ * The answer on a field's header line. The value follows the first colon that is not
++ * inside parentheses, so `**Tier** (prohibited / high / limited / minimal):` has no
++ * value. When the colon sits inside the bold label (`**Tier:**`), the rest is the value.
++ */
++function inlineValue(rest: string, labelHasColon: boolean): { value: string; isField: boolean } {
++  if (labelHasColon) return { value: rest.trim(), isField: true };
++  let depth = 0;
++  for (let i = 0; i < rest.length; i += 1) {
++    const c = rest[i];
++    if (c === '(') depth += 1;
++    else if (c === ')') depth = Math.max(0, depth - 1);
++    else if (c === ':' && depth === 0) return { value: rest.slice(i + 1).trim(), isField: true };
+   }
+-  return null;
++  return { value: rest.trim(), isField: false };
+ }
+ 
+-function answeredText(body: string): string {
++function parseFields(lines: string[]): Field[] {
++  const fields: Field[] = [];
++  lines.forEach((line, index) => {
++    const m = line.match(FIELD_LINE);
++    if (!m) return;
++    const indent = m[1].length;
++    const labelRaw = m[2];
++    const labelHasColon = /:\s*$/.test(labelRaw);
++    const { value, isField } = inlineValue(m[3], labelHasColon);
++
++    // Indented lines (and blank lines between them) belong to this field.
++    const continuation: string[] = [];
++    for (let j = index + 1; j < lines.length; j += 1) {
++      const next = lines[j];
++      if (next.trim() === '') {
++        continuation.push(next);
++        continue;
++      }
++      if (leadingWhitespace(next) <= indent) break;
++      continuation.push(next);
++    }
++    while (continuation.length && continuation[continuation.length - 1].trim() === '') {
++      continuation.pop();
++    }
++
++    // A nested field that is itself unanswered does not answer its parent.
++    const continuationAnswers = continuation.some((l) => {
++      if (l.trim() === '') return false;
++      const nested = l.match(FIELD_LINE);
++      if (!nested) return true;
++      const info = inlineValue(nested[3], /:\s*$/.test(nested[2]));
++      return !info.isField || info.value !== '';
++    });
++
++    fields.push({
++      label: labelRaw.replace(/:\s*$/, '').trim(),
++      line,
++      value,
++      continuation,
++      // A bold line without a colon (e.g. `- **Note: none.**`) is prose, not a field.
++      empty: isField && value === '' && !continuationAnswers,
++      index
++    });
++  });
++  return fields;
++}
++
++/**
++ * The answer of the field whose label starts with `stem` (bold `**Stem**` style, with the
++ * answer on the header line or indented beneath it), or of a plain `- Stem: value` bullet.
++ */
++function answerFor(body: string, fields: Field[], stem: string): string | null {
++  const field = fields.find((f) => new RegExp(`^${stem}\\b`, 'i').test(f.label));
++  if (field) return [field.value, ...field.continuation].join('\n').trim();
++  const plain = body
++    .split(/\r?\n/)
++    .find((l) => new RegExp(`^\\s*[-*]\\s*${stem}\\b`, 'i').test(l));
++  if (plain === undefined) return null;
++  const colon = plain.indexOf(':');
++  return colon === -1 ? plain.trim() : plain.slice(colon + 1).trim();
++}
++
++function extractTier(body: string, fields: Field[]): RiskTier | null {
++  // An explicit "Tier" field is authoritative - a body search would pick up incidental
++  // mentions like "(tier below high)" in the justification.
++  const answer = answerFor(body, fields, 'tier') ?? body;
++  // Skip the template's enum hint "(prohibited / high / limited / minimal)".
++  const cleaned = answer.replace(/\((?:[^)]*\/){2,}[^)]*\)/g, '');
++  const found = RISK_TIERS.filter((t) => new RegExp(`\\b${t}\\b`, 'i').test(cleaned));
++  return found.length === 1 ? found[0] : null;
++}
++
++/** The subsection body without the header lines of its empty fields. */
++function answeredText(body: string, fields: Field[]): string {
++  const emptyIndexes = new Set(fields.filter((f) => f.empty).map((f) => f.index));
+   return body
+     .split(/\r?\n/)
+-    .filter((l) => !EMPTY_FIELD.test(l))
++    .filter((_, i) => !emptyIndexes.has(i))
+     .join('\n')
+     .trim();
+ }
+@@ -126,7 +219,8 @@ export function validateSpec(markdown: string): GateResult {
+     }
+ 
+     const body = section.body;
+-    const answered = answeredText(body);
++    const fields = parseFields(body.split(/\r?\n/));
++    const answered = answeredText(body, fields);
+ 
+     if (!answered) {
+       findings.push({
+@@ -145,12 +239,20 @@ export function validateSpec(markdown: string): GateResult {
+         source: 'validator'
+       });
+     }
+-    const emptyFields = body.split(/\r?\n/).filter((l) => EMPTY_FIELD.test(l));
+-    for (const line of emptyFields) {
++    const unresolved = body.match(NEEDS_HUMAN_INPUT)?.length ?? 0;
++    if (unresolved > 0) {
++      findings.push({
++        checkId: check.id,
++        severity: 'block',
++        message: `"${check.title}" has ${unresolved} unresolved "NEEDS HUMAN INPUT" item(s). A human must answer them before implementation starts.`,
++        source: 'validator'
++      });
++    }
++    for (const field of fields.filter((f) => f.empty)) {
+       findings.push({
+         checkId: check.id,
+         severity: 'block',
+-        message: `Unanswered field in "${check.title}": ${line.trim()}`,
++        message: `Unanswered field in "${check.title}": ${field.line.trim()}`,
+         source: 'validator'
+       });
+     }
+@@ -164,7 +266,7 @@ export function validateSpec(markdown: string): GateResult {
+     }
+ 
+     if (check.id === 'risk-tier') {
+-      tier = extractTier(body);
++      tier = extractTier(body, fields);
+       if (!tier) {
+         findings.push({
+           checkId: check.id,
+@@ -180,10 +282,7 @@ export function validateSpec(markdown: string): GateResult {
+           source: 'validator'
+         });
+       } else if (tier === 'high') {
+-        const signoffLine = body
+-          .split(/\r?\n/)
+-          .find((l) => /sign[- ]?off/i.test(l) && !EMPTY_FIELD.test(l));
+-        const signoffValue = signoffLine ? signoffLine.split(':').slice(1).join(':').trim() : '';
++        const signoffValue = answerFor(body, fields, 'sign[- ]?off') ?? '';
+         if (!signoffValue || /not\s+required/i.test(signoffValue)) {
+           findings.push({
+             checkId: check.id,

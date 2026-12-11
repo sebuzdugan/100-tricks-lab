@@ -1,0 +1,160 @@
+diff --git a/packages/frai-gate/src/cli.ts b/packages/frai-gate/src/cli.ts
+index 1765ae1..8c0479c 100644
+--- a/packages/frai-gate/src/cli.ts
++++ b/packages/frai-gate/src/cli.ts
+@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
+ import path from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ import { validateSpec } from './gate/validate.js';
+-import { renderJson, renderText } from './gate/report.js';
++import { renderJson, renderSummary, renderText } from './gate/report.js';
+ import { verdictFrom } from './gate/schema.js';
+ import { draftGateSection, smartReview } from './pipeline/agent.js';
+ 
+@@ -35,6 +35,8 @@ Usage:
+   frai-gate check <spec.md> [options]    Validate the spec's Responsible AI Gate
+       --smart                            Add an AI quality review of the gate answers (Claude Agent SDK)
+       --json                             Machine-readable output
++      --summary                          One-line verdict for CI logs, e.g. "BLOCK 5/7: evaluation, transparency"
++                                         (--json takes priority if both are given)
+   frai-gate draft [--out <file>] [--print]
+                                          Scan this repo with a read-only agent and draft a filled-in
+                                          gate section grounded in the code (default out: rai-gate-draft.md)
+@@ -104,7 +106,7 @@ async function cmdInit(args: Args): Promise<number> {
+ async function cmdCheck(args: Args): Promise<number> {
+   const specPath = args.positional[0];
+   if (!specPath) {
+-    console.error('Usage: frai-gate check <spec.md> [--smart] [--json]');
++    console.error('Usage: frai-gate check <spec.md> [--smart] [--json] [--summary]');
+     return 2;
+   }
+   const markdown = await fs.readFile(path.resolve(process.cwd(), specPath), 'utf8');
+@@ -118,7 +120,13 @@ async function cmdCheck(args: Args): Promise<number> {
+     console.error('Skipping smart review: no gate section to review.');
+   }
+ 
+-  console.log(args.flags.has('json') ? renderJson(result, specPath) : renderText(result, specPath));
++  if (args.flags.has('json')) {
++    console.log(renderJson(result, specPath));
++  } else if (args.flags.has('summary')) {
++    console.log(renderSummary(result));
++  } else {
++    console.log(renderText(result, specPath));
++  }
+   return result.verdict === 'BLOCK' ? 1 : 0;
+ }
+ 
+diff --git a/packages/frai-gate/src/gate/report.test.ts b/packages/frai-gate/src/gate/report.test.ts
+new file mode 100644
+index 0000000..47c630c
+--- /dev/null
++++ b/packages/frai-gate/src/gate/report.test.ts
+@@ -0,0 +1,62 @@
++import { describe, expect, it } from 'vitest';
++import { renderSummary } from './report.js';
++import type { Finding, GateResult, Severity, Verdict } from './schema.js';
++
++function result(findings: Array<[string, Severity]>, verdict?: Verdict): GateResult {
++  const mapped: Finding[] = findings.map(([checkId, severity]) => ({
++    checkId,
++    severity,
++    message: 'x',
++    source: 'validator'
++  }));
++  const computed: Verdict = mapped.some((f) => f.severity === 'block')
++    ? 'BLOCK'
++    : mapped.length > 0
++      ? 'WARN'
++      : 'PASS';
++  return { verdict: verdict ?? computed, tier: 'limited', findings: mapped, gateSection: '## x' };
++}
++
++describe('renderSummary', () => {
++  it('reports PASS 7/7 with no findings', () => {
++    expect(renderSummary(result([]))).toBe('PASS 7/7');
++  });
++
++  it('does not reduce the count for warnings', () => {
++    expect(renderSummary(result([['evaluation', 'warn'], ['monitoring', 'warn']]))).toBe(
++      'WARN 7/7'
++    );
++  });
++
++  it('lists blocked checks in GATE_CHECKS order, each once', () => {
++    const r = result([
++      ['transparency', 'block'],
++      ['evaluation', 'block'],
++      ['evaluation', 'block'],
++      ['evaluation', 'warn']
++    ]);
++    expect(renderSummary(r)).toBe('BLOCK 5/7: evaluation, transparency');
++  });
++
++  it('counts a check with both block and warn findings as blocked', () => {
++    const r = result([
++      ['bias', 'warn'],
++      ['bias', 'block']
++    ]);
++    expect(renderSummary(r)).toBe('BLOCK 6/7: bias');
++  });
++
++  it('ignores block findings whose checkId is not a gate check', () => {
++    expect(renderSummary(result([['unknown-check', 'block']]))).toBe('BLOCK 7/7');
++  });
++
++  it('reports structure when the gate section is missing', () => {
++    expect(renderSummary(result([['structure', 'block']]))).toBe('BLOCK 0/7: structure');
++  });
++
++  it('keeps the verdict from the result rather than recomputing it', () => {
++    expect(renderSummary(result([['risk-tier', 'block']], 'WARN'))).toBe(
++      'WARN 6/7: risk-tier'
++    );
++  });
++});
+diff --git a/packages/frai-gate/src/gate/report.ts b/packages/frai-gate/src/gate/report.ts
+index d83a05a..98685d2 100644
+--- a/packages/frai-gate/src/gate/report.ts
++++ b/packages/frai-gate/src/gate/report.ts
+@@ -1,4 +1,4 @@
+-import { Finding, GateResult } from './schema.js';
++import { Finding, GATE_CHECKS, GateResult } from './schema.js';
+ 
+ const VERDICT_ICON: Record<GateResult['verdict'], string> = {
+   PASS: '✅',
+@@ -32,6 +32,24 @@ export function renderText(result: GateResult, specPath: string): string {
+   return out.join('\n');
+ }
+ 
++/**
++ * One-line summary for CI logs, e.g. `BLOCK 5/7: evaluation, transparency`.
++ * `answered` counts gate checks with no block-severity finding; warnings don't reduce it.
++ */
++export function renderSummary(result: GateResult): string {
++  const total = GATE_CHECKS.length;
++  if (result.findings.some((f) => f.checkId === 'structure')) {
++    return `${result.verdict} 0/${total}: structure`;
++  }
++  const blocked = new Set(
++    result.findings.filter((f) => f.severity === 'block').map((f) => f.checkId)
++  );
++  const blockedChecks = GATE_CHECKS.filter((c) => blocked.has(c.id)).map((c) => c.id);
++  const answered = total - blockedChecks.length;
++  const suffix = blockedChecks.length > 0 ? `: ${blockedChecks.join(', ')}` : '';
++  return `${result.verdict} ${answered}/${total}${suffix}`;
++}
++
+ export function renderJson(result: GateResult, specPath: string): string {
+   return JSON.stringify(
+     {
+diff --git a/packages/frai-gate/src/index.ts b/packages/frai-gate/src/index.ts
+index 91b6147..dfa7516 100644
+--- a/packages/frai-gate/src/index.ts
++++ b/packages/frai-gate/src/index.ts
+@@ -1,5 +1,5 @@
+ export { validateSpec, extractGateSection } from './gate/validate.js';
+-export { renderText, renderJson } from './gate/report.js';
++export { renderText, renderJson, renderSummary } from './gate/report.js';
+ export { draftGateSection, smartReview } from './pipeline/agent.js';
+ export {
+   GATE_CHECKS,

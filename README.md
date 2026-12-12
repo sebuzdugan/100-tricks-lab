@@ -123,6 +123,7 @@ The verdict rule is written down **before** the runs, in [PROTOCOL.md](PROTOCOL.
 | 77 | Add a Stop hook that runs tsc + vitest when the agent tries to finish and blocks "done" on a failure (max 3 blocks) | On Haiku 5.5 (d77) the hook never stepped in: 0 blocks, 18/18 vs 18/18. On Haiku 4.5 (d77b) 9/18 vs 3/18 passed (p 0.075; h2 6/9 vs 1/9, t2 3/9 vs 2/9); it blocked 7 runs and rescued 4, and in all 4 the code was already right and only a test the agent wrote itself changed; all 9 remaining failures were in checks the hook does not run; $0.46 vs $0.36 a run, $0.93 vs $2.17 per passed run | 🟡 plausible |
 | 78 | Tell the agent how many tokens to use ("Use about 40k tokens for this task.", then a rerun with 2k) | 18/18 vs 18/18 passed on both budgets (d78 40k, d78b 2k); 40k is 5x to 12x what these runs write, so it never binds; at 2k the budgeted runs still wrote 1.6x to 3.7x the budget in output alone; output tokens moved in opposite directions on the two tasks and flipped between days (inside the noise); 0 of 36 replies mentioned the budget each day; $0.0113 vs $0.0121 a run (40k), $0.0093 vs $0.0106 (2k). Haiku 5.5 | ❌ cut |
 | 79 | Tell the agent to keep going until it's done (one CLAUDE.md line: "Keep going until the task is completely done. Don't stop early or ask for confirmation.") | 18/18 vs 18/18 passed; no run stalled or ended on a question on either side, and 0 files changed outside the task's package, so there was nothing for the line to fix and no over-work; it loaded in 18 of 18 runs; turns +2% on the feature and -14% on the bug fix (inside the noise); $0.0109 vs $0.0112 a run. Short tasks only, long or vague jobs not tested. Haiku 5.5 | ⏳ too few to judge |
+| 80 | Switch the model from Haiku 4.5 to Haiku 5.5 (same prompt, default settings) | 18/18 vs 3/18 passed (t2 9/9 vs 1/9, h2 9/9 vs 2/9); $0.034 vs $0.41 a run and $0.034 vs $2.44 per passed run, about 72x lower (Claude Code's API-equivalent estimate); all 15 Haiku 4.5 failures still claimed success, 8 of them had changed a function's signature and broken its contract. Two tasks, one Claude Code version, which also sets itself up a bit differently for each model | ✅ confirmed |
 
 **Module 4, after 10 days of long sessions:** 3 kept, 1 cut, 6 optional. No long-session trick helped here. Missing docs and CLAUDE.md rules did.
 
@@ -139,7 +140,7 @@ A new row lands here the day its post goes live.
 ```mermaid
 flowchart TB
   M1["✅ 1-10 · Setup<br>your rules file"] --> M2["✅ 11-20 · Planning"] --> M3["✅ 21-30 · Prompting"] --> M4["✅ 31-40 · Context"] --> M5["✅ 41-50 · Verification"]
-  M5 --> M6["✅ 51-60 · Debugging"] --> M7["✅ 61-70 · Skills and MCP"] --> M8["▶️ 71-80 · Safety"] --> M9["81-90 · Cost and models"] --> M10["91-100 · Long runs"]
+  M5 --> M6["✅ 51-60 · Debugging"] --> M7["✅ 61-70 · Skills and MCP"] --> M8["✅ 71-80 · This month's tips"] --> M9["▶️ 81-90 · Safety"] --> M10["91-100 · Cost, models, long runs"]
   style M1 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
   style M2 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
   style M3 fill:#A3E635,stroke:#A3E635,color:#0B0B0D

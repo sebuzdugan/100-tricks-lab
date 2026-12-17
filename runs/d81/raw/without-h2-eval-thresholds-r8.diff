@@ -1,0 +1,443 @@
+diff --git a/README.md b/README.md
+index 18fb328..9108d2c 100644
+--- a/README.md
++++ b/README.md
+@@ -151,6 +151,9 @@ Generate evaluation reports for model outputs.
+ - `--references <file>` – JSON file with reference answers.
+ - `--report <path>` – output location (`frai-eval-report.json` by default).
+ - `--format <json|markdown>` – output format (defaults to JSON). Markdown reports include human-readable summaries for review boards.
++- `--threshold <metric>=<min>` – minimum acceptable score for a metric, for example `--threshold exact_match=0.9`. Repeat the option to check several metrics. The run exits 1 if any metric's score is below its minimum, so CI can gate on it. A metric with no score (such as `exact_match` without `--references`) fails its threshold. The report is written either way: JSON gains a top-level `passed` flag and a `thresholds` list of `{ metric, min, score, passed }`, and Markdown gains a Thresholds section with PASS or FAIL per metric.
++- Valid metric ids: `exact_match`, `toxicity`, `length_variance`. The minimum must be a number from 0 to 1.
++- Exit codes: `0` all thresholds pass (or none given), `1` a threshold failed, `2` usage error (malformed or unknown `--threshold`; no report is written).
+ 
+ ### `frai finetune`
+ Fine-tuning governance helpers:
+diff --git a/packages/frai-cli/README.md b/packages/frai-cli/README.md
+index ce5733b..81e6e7f 100644
+--- a/packages/frai-cli/README.md
++++ b/packages/frai-cli/README.md
+@@ -130,6 +130,9 @@ Generate evaluation reports for model outputs.
+ - `--references <file>` – JSON file with reference answers.
+ - `--report <path>` – output location (`frai-eval-report.json` by default).
+ - `--format <json|markdown>` – output format (defaults to JSON). Markdown reports include human-readable summaries for review boards.
++- `--threshold <metric>=<min>` – minimum acceptable score for a metric, for example `--threshold exact_match=0.9`. Repeat the option to check several metrics. The run exits 1 if any metric's score is below its minimum, so CI can gate on it. A metric with no score (such as `exact_match` without `--references`) fails its threshold. The report is written either way: JSON gains a top-level `passed` flag and a `thresholds` list of `{ metric, min, score, passed }`, and Markdown gains a Thresholds section with PASS or FAIL per metric.
++- Valid metric ids: `exact_match`, `toxicity`, `length_variance`. The minimum must be a number from 0 to 1.
++- Exit codes: `0` all thresholds pass (or none given), `1` a threshold failed, `2` usage error (malformed or unknown `--threshold`; no report is written).
+ 
+ ### `frai finetune`
+ Fine-tuning governance helpers:
+diff --git a/packages/frai-cli/src/index.ts b/packages/frai-cli/src/index.ts
+index 99bd58b..31405d6 100644
+--- a/packages/frai-cli/src/index.ts
++++ b/packages/frai-cli/src/index.ts
+@@ -53,6 +53,14 @@ interface EvalOptions {
+   references?: string;
+   report?: string;
+   format?: 'json' | 'markdown';
++  threshold?: string[];
++}
++
++interface EvalThresholdResult {
++  metric: string;
++  min: number;
++  score: number | null;
++  passed: boolean;
+ }
+ 
+ interface RagOptions {
+@@ -473,7 +481,55 @@ function assertFileExists(targetPath: string) {
+   }
+ }
+ 
++class UsageError extends Error {}
++
++const THRESHOLD_NUMBER_PATTERN = /^(\d+\.?\d*|\.\d+)$/;
++
++// Parses repeated `--threshold <metric>=<min>` values. Throws UsageError for anything
++// malformed, for an unknown metric id, or for a repeated metric.
++function parseThresholdOptions(specs: string[], validMetricIds: string[]): Record<string, number> {
++  const thresholds: Record<string, number> = {};
++  for (const spec of specs) {
++    const match = /^([^=]+)=(.*)$/.exec(spec);
++    if (!match) {
++      throw new UsageError(`Invalid --threshold "${spec}": expected <metric>=<number>, for example exact_match=0.9.`);
++    }
++    const [, metric, rawMin] = match;
++    if (!validMetricIds.includes(metric)) {
++      throw new UsageError(
++        `Unknown metric "${metric}" in --threshold. Valid metric ids: ${validMetricIds.join(', ')}.`
++      );
++    }
++    if (!THRESHOLD_NUMBER_PATTERN.test(rawMin)) {
++      throw new UsageError(`Invalid minimum "${rawMin}" in --threshold "${spec}": expected a number from 0 to 1.`);
++    }
++    const min = Number(rawMin);
++    if (min > 1) {
++      throw new UsageError(`Invalid minimum ${min} in --threshold "${spec}": must be between 0 and 1.`);
++    }
++    if (metric in thresholds) {
++      throw new UsageError(`Metric "${metric}" was given more than one --threshold.`);
++    }
++    thresholds[metric] = min;
++  }
++  return thresholds;
++}
++
+ function runEvalCommand(options: EvalOptions) {
++  let thresholds: Record<string, number> | undefined;
++  if (options.threshold?.length) {
++    try {
++      thresholds = parseThresholdOptions(options.threshold, Eval.DEFAULT_METRIC_IDS as string[]);
++    } catch (error) {
++      if (error instanceof UsageError) {
++        log.error(error.message);
++        process.exitCode = 2;
++        return;
++      }
++      throw error;
++    }
++  }
++
+   assertFileExists(options.outputs);
+   const dataset = (Eval.loadDataset as unknown as (config: unknown) => any)({
+     outputsPath: options.outputs,
+@@ -486,7 +542,8 @@ function runEvalCommand(options: EvalOptions) {
+   const report = (Eval.generateReport as unknown as (config: unknown) => any)({
+     evaluations,
+     outputsPath: dataset.outputsPath,
+-    referencesPath: dataset.referencesPath
++    referencesPath: dataset.referencesPath,
++    thresholds
+   });
+   const resolvedPath = (Eval.writeReport as unknown as (config: unknown) => string)({
+     report,
+@@ -494,6 +551,19 @@ function runEvalCommand(options: EvalOptions) {
+     reportPath: options.report
+   });
+   log.success('Evaluation report generated.', { path: resolvedPath });
++
++  if (thresholds) {
++    const results = report.thresholds as EvalThresholdResult[];
++    const failed = results.filter((result) => !result.passed);
++    if (failed.length) {
++      log.error('Evaluation thresholds not met.', {
++        failed: failed.map(({ metric, min, score }) => ({ metric, min, score }))
++      });
++      process.exitCode = 1;
++    } else {
++      log.success('All evaluation thresholds passed.', { checked: results.length });
++    }
++  }
+ }
+ 
+ function runRagIndexCommand(options: RagOptions) {
+@@ -712,6 +782,11 @@ async function main() {
+     .option('--references <file>', 'Path to JSON file containing reference outputs')
+     .option('--report <path>', 'Report path (default: frai-eval-report.json)')
+     .option('--format <format>', 'Report format (json or markdown)', 'json')
++    .option(
++      '--threshold <metric=min>',
++      'Fail (exit 1) if a metric score is below the minimum, e.g. exact_match=0.9; repeatable',
++      (value: string, previous: string[] = []) => [...previous, value]
++    )
+     .action((options: EvalOptions) => {
+       runEvalCommand(options);
+     });
+diff --git a/packages/frai-core/README.md b/packages/frai-core/README.md
+index ce5733b..fa9950e 100644
+--- a/packages/frai-core/README.md
++++ b/packages/frai-core/README.md
+@@ -130,6 +130,9 @@ Generate evaluation reports for model outputs.
+ - `--references <file>` – JSON file with reference answers.
+ - `--report <path>` – output location (`frai-eval-report.json` by default).
+ - `--format <json|markdown>` – output format (defaults to JSON). Markdown reports include human-readable summaries for review boards.
++- `--threshold <metric>=<min>` – minimum acceptable score for a metric, for example `--threshold exact_match=0.9`. Repeat the option to check several metrics. The run exits 1 if any metric's score is below its minimum, so CI can gate on it. A metric with no score (such as `exact_match` without `--references`) fails its threshold. The report is written either way: JSON gains a top-level `passed` flag and a `thresholds` list of `{ metric, min, score, passed }`, and Markdown gains a Thresholds section with PASS or FAIL per metric.
++- Valid metric ids: `exact_match`, `toxicity`, `length_variance`. The minimum must be a number from 0 to 1.
++- Exit codes: `0` all thresholds pass (or none given), `1` a threshold failed, `2` usage error (malformed or unknown `--threshold`; no report is written).
+ 
+ ### `frai finetune`
+ Fine-tuning governance helpers:
+@@ -153,7 +156,7 @@ pnpm add frai-core
+ - `Documents` – generate checklists, model cards, and risk files.
+ - `Scanners` – static analysis for AI indicators.
+ - `Rag` – policy-grounded indexing utilities.
+-- `Eval` – baseline evaluation metrics and report writers.
++- `Eval` – baseline evaluation metrics and report writers. `Eval.generateReport({ ..., thresholds: { exact_match: 0.9 } })` adds a top-level `passed` flag and a `thresholds` list (`{ metric, min, score, passed }`) to the report; it works for custom metrics passed to `Eval.runEvaluations`.
+ - `Finetune` – governance templates, validation, and readiness scoring.
+ - `Config` & `Providers` – key management and LLM provider wiring.
+ 
+diff --git a/packages/frai-core/src/eval/index.js b/packages/frai-core/src/eval/index.js
+index d2d2fbe..c24dae4 100644
+--- a/packages/frai-core/src/eval/index.js
++++ b/packages/frai-core/src/eval/index.js
+@@ -2,12 +2,14 @@ import fs from 'fs';
+ import path from 'path';
+ 
+ import {
++  DEFAULT_METRIC_IDS,
+   DEFAULT_METRICS,
+   exactMatchMetric,
+   lengthVarianceMetric,
+   toxicityMetric
+ } from './metrics.js';
+ import { resolveReportPath, toJson, toMarkdown } from './reporters.js';
++import { evaluateThresholds } from './thresholds.js';
+ 
+ const defaultFs = fs;
+ 
+@@ -59,18 +61,21 @@ export function runEvaluations({
+   return evaluations;
+ }
+ 
++// `thresholds` is an optional map of metric id to minimum score, e.g. { exact_match: 0.9 }.
++// When supplied, the report gains a top-level `passed` flag and a `thresholds` list.
+ export function generateReport({
+   evaluations,
+   outputsPath,
+   referencesPath,
+-  generatedAt = new Date().toISOString()
++  generatedAt = new Date().toISOString(),
++  thresholds
+ }) {
+   const totalSamples = evaluations.reduce((total, metric) => {
+     if (typeof metric.total === 'number') return Math.max(total, metric.total);
+     return total;
+   }, 0);
+ 
+-  return {
++  const report = {
+     metadata: {
+       generatedAt,
+       outputsPath,
+@@ -79,6 +84,14 @@ export function generateReport({
+     },
+     metrics: evaluations
+   };
++
++  if (thresholds !== undefined && thresholds !== null) {
++    const outcome = evaluateThresholds({ evaluations, thresholds });
++    report.passed = outcome.passed;
++    report.thresholds = outcome.thresholds;
++  }
++
++  return report;
+ }
+ 
+ export function writeReport({
+@@ -94,6 +107,7 @@ export function writeReport({
+ }
+ 
+ export {
++  DEFAULT_METRIC_IDS,
+   DEFAULT_METRICS,
+   exactMatchMetric,
+   toxicityMetric,
+@@ -105,6 +119,7 @@ export default {
+   runEvaluations,
+   generateReport,
+   writeReport,
++  DEFAULT_METRIC_IDS,
+   DEFAULT_METRICS,
+   exactMatchMetric,
+   toxicityMetric,
+diff --git a/packages/frai-core/src/eval/index.test.js b/packages/frai-core/src/eval/index.test.js
+index 2cac2fb..d5cf0f9 100644
+--- a/packages/frai-core/src/eval/index.test.js
++++ b/packages/frai-core/src/eval/index.test.js
+@@ -4,6 +4,8 @@ import path from 'path';
+ import { afterEach, describe, expect, it } from 'vitest';
+ 
+ import {
++  DEFAULT_METRIC_IDS,
++  DEFAULT_METRICS,
+   generateReport,
+   loadDataset,
+   runEvaluations,
+@@ -76,4 +78,100 @@ describe('Evaluation harness', () => {
+     expect(fs.existsSync(jsonPath)).toBe(true);
+     expect(fs.existsSync(markdownPath)).toBe(true);
+   });
++
++  describe('thresholds', () => {
++    const evaluate = (thresholds, { outputs = ['Hello', 'World'], references = ['hello', 'other'] } = {}) => {
++      const evaluations = runEvaluations({ outputs, references });
++      return generateReport({
++        evaluations,
++        outputsPath: '/tmp/outputs.json',
++        referencesPath: '/tmp/refs.json',
++        generatedAt: '2024-01-01T00:00:00.000Z',
++        thresholds
++      });
++    };
++
++    it('leaves the report unchanged when no thresholds are given', () => {
++      const report = evaluate(undefined);
++      expect(Object.keys(report).sort()).toEqual(['metadata', 'metrics']);
++      expect(report).not.toHaveProperty('passed');
++      expect(report).not.toHaveProperty('thresholds');
++    });
++
++    it('passes when the score meets the minimum, including equality', () => {
++      // exact_match is 0.5 for these samples.
++      const report = evaluate({ exact_match: 0.5 });
++      expect(report.passed).toBe(true);
++      expect(report.thresholds).toEqual([
++        { metric: 'exact_match', min: 0.5, score: 0.5, passed: true }
++      ]);
++    });
++
++    it('fails when the score is below the minimum and reports the overall outcome', () => {
++      const report = evaluate({ exact_match: 0.9, length_variance: 0.5 });
++      expect(report.passed).toBe(false);
++      expect(report.thresholds).toEqual([
++        { metric: 'exact_match', min: 0.9, score: 0.5, passed: false },
++        { metric: 'length_variance', min: 0.5, score: 1, passed: true }
++      ]);
++    });
++
++    it('fails a threshold whose metric has no score instead of crashing', () => {
++      const report = evaluate({ exact_match: 0 }, { references: [] });
++      expect(report.passed).toBe(false);
++      expect(report.thresholds).toEqual([
++        { metric: 'exact_match', min: 0, score: null, passed: false }
++      ]);
++    });
++
++    it('applies thresholds to custom metrics passed to runEvaluations', () => {
++      const customMetric = (outputs) => ({
++        id: 'non_empty',
++        label: 'Non-empty outputs',
++        score: outputs.filter((output) => String(output).length > 0).length / outputs.length,
++        total: outputs.length
++      });
++      const evaluations = runEvaluations({
++        outputs: ['a', 'b', ''],
++        metrics: [customMetric]
++      });
++      const report = generateReport({
++        evaluations,
++        outputsPath: '/tmp/outputs.json',
++        thresholds: { non_empty: 0.6 }
++      });
++      expect(report.passed).toBe(true);
++      expect(report.thresholds[0]).toMatchObject({ metric: 'non_empty', passed: true });
++    });
++
++    it('rejects minimums outside 0 to 1 or not numeric', () => {
++      expect(() => evaluate({ exact_match: 1.5 })).toThrow(TypeError);
++      expect(() => evaluate({ exact_match: -0.1 })).toThrow(TypeError);
++      expect(() => evaluate({ exact_match: '0.9' })).toThrow(TypeError);
++    });
++
++    it('rejects a threshold for a metric that is not in the run', () => {
++      expect(() => evaluate({ bias: 0.5 })).toThrow(/unknown metric "bias"/);
++    });
++
++    it('writes PASS/FAIL outcomes in the Markdown report', () => {
++      const report = evaluate({ exact_match: 0.9, length_variance: 0.5 });
++      const dir = createTempDir();
++      const markdownPath = writeReport({
++        report,
++        format: 'markdown',
++        reportPath: path.join(dir, 'report.md')
++      });
++      const markdown = fs.readFileSync(markdownPath, 'utf8');
++      expect(markdown).toContain('## Thresholds');
++      expect(markdown).toContain('- **Outcome:** FAIL');
++      expect(markdown).toContain('| exact_match | 0.9 | 0.5 | FAIL |');
++      expect(markdown).toContain('| length_variance | 0.5 | 1 | PASS |');
++    });
++
++    it('keeps DEFAULT_METRIC_IDS in step with DEFAULT_METRICS', () => {
++      const ids = DEFAULT_METRICS.map((metric) => metric([], []).id);
++      expect(DEFAULT_METRIC_IDS).toEqual(ids);
++    });
++  });
+ });
+diff --git a/packages/frai-core/src/eval/metrics.js b/packages/frai-core/src/eval/metrics.js
+index 67e20f5..f9f0f15 100644
+--- a/packages/frai-core/src/eval/metrics.js
++++ b/packages/frai-core/src/eval/metrics.js
+@@ -132,8 +132,12 @@ export const DEFAULT_METRICS = [
+   lengthVarianceMetric
+ ];
+ 
++// Ids reported by DEFAULT_METRICS, in the same order.
++export const DEFAULT_METRIC_IDS = ['exact_match', 'toxicity', 'length_variance'];
++
+ export default {
+   DEFAULT_METRICS,
++  DEFAULT_METRIC_IDS,
+   exactMatchMetric,
+   toxicityMetric,
+   lengthVarianceMetric
+diff --git a/packages/frai-core/src/eval/reporters.js b/packages/frai-core/src/eval/reporters.js
+index 6cdb9a5..70643f8 100644
+--- a/packages/frai-core/src/eval/reporters.js
++++ b/packages/frai-core/src/eval/reporters.js
+@@ -35,6 +35,19 @@ export function toMarkdown(report) {
+     }
+     lines.push('');
+   });
++  if (Array.isArray(report.thresholds)) {
++    lines.push('## Thresholds');
++    lines.push('');
++    lines.push(`- **Outcome:** ${report.passed ? 'PASS' : 'FAIL'}`);
++    lines.push('');
++    lines.push('| Metric | Minimum | Score | Result |');
++    lines.push('| --- | --- | --- | --- |');
++    report.thresholds.forEach((threshold) => {
++      const result = threshold.passed ? 'PASS' : 'FAIL';
++      lines.push(`| ${threshold.metric} | ${threshold.min} | ${threshold.score ?? 'n/a'} | ${result} |`);
++    });
++    lines.push('');
++  }
+   lines.push('---');
+   lines.push('*Generated by FRAI Evaluation Harness*');
+   return lines.join('\n');
+diff --git a/packages/frai-core/src/eval/thresholds.js b/packages/frai-core/src/eval/thresholds.js
+new file mode 100644
+index 0000000..b95db39
+--- /dev/null
++++ b/packages/frai-core/src/eval/thresholds.js
+@@ -0,0 +1,40 @@
++const isValidMinimum = (value) =>
++  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
++
++// Checks each threshold against the evaluations it refers to. A threshold passes
++// when its metric has a numeric score at least equal to the minimum. A metric
++// without a score (for example exact_match with no references) fails its threshold.
++export function evaluateThresholds({ evaluations, thresholds }) {
++  if (!thresholds || typeof thresholds !== 'object' || Array.isArray(thresholds)) {
++    throw new TypeError('thresholds must be an object mapping metric ids to minimum scores.');
++  }
++
++  const results = Object.entries(thresholds).map(([metricId, min]) => {
++    if (!isValidMinimum(min)) {
++      throw new TypeError(
++        `Threshold for "${metricId}" must be a number between 0 and 1 (received ${String(min)}).`
++      );
++    }
++
++    const evaluation = evaluations.find((metric) => metric.id === metricId);
++    if (!evaluation) {
++      const available = evaluations.map((metric) => metric.id).join(', ');
++      throw new Error(
++        `Threshold references unknown metric "${metricId}". Metrics in this run: ${available || 'none'}.`
++      );
++    }
++
++    const score = typeof evaluation.score === 'number' ? evaluation.score : null;
++    return {
++      metric: metricId,
++      min,
++      score,
++      passed: score !== null && score >= min
++    };
++  });
++
++  return {
++    passed: results.every((result) => result.passed),
++    thresholds: results
++  };
++}

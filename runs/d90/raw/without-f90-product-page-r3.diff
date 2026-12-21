@@ -1,0 +1,141 @@
+diff --git a/src/catalog/describe.js b/src/catalog/describe.js
+new file mode 100644
+index 0000000..832f148
+--- /dev/null
++++ b/src/catalog/describe.js
+@@ -0,0 +1,57 @@
++import { findProduct } from '../data/products.js';
++import { complete } from '../model.js';
++import { escapeHtml } from '../widget/escape.js';
++import { renderProductPage } from './page.js';
++
++/**
++ * Writes the product description with the language model and publishes the product page.
++ *
++ * The description is published on a public, search-indexed page with no human review, so:
++ * - the model's text is treated as plain text: every paragraph is HTML-escaped before it goes into the page;
++ * - if the model rejects or returns no text, nothing is saved and the current page stays as it is.
++ *
++ * @param {string} sku
++ * @param {{ model: (prompt: string) => Promise<string>, pages: { save: (path: string, html: string) => Promise<unknown> } }} deps
++ * @returns {Promise<{ path: string, html: string }>}
++ */
++export async function publishProductDescription(sku, { model, pages }) {
++  const product = findProduct(sku);
++  if (!product) {
++    const err = new Error(`No product with sku ${sku}`);
++    err.code = 'PRODUCT_NOT_FOUND';
++    throw err;
++  }
++
++  const prompt = buildPrompt(product);
++  const text = await complete(model, prompt);
++  if (!text) throw new Error(`Model returned no description for ${sku}`);
++
++  const paragraphs = text
++    .split(/\n\s*\n/)
++    .map((p) => p.trim())
++    .filter(Boolean);
++  const descriptionHtml = paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n');
++
++  const html = renderProductPage(product, descriptionHtml);
++  const path = `/products/${product.slug}`;
++  await pages.save(path, html);
++  return { path, html };
++}
++
++function buildPrompt(product) {
++  const price = `${product.price.toFixed(2)} ${product.currency}`;
++  return [
++    'Write the product description for an online homeware shop (Fernhill Home).',
++    '',
++    `Product name: ${product.name}`,
++    `Materials: ${product.materials.join(', ')}`,
++    `Size: ${product.dimensions}`,
++    `Price: ${price}`,
++    '',
++    'Requirements:',
++    '- Two or three short paragraphs, separated by a blank line.',
++    '- Plain text only: no HTML, no Markdown, no headings, no lists.',
++    '- Use only the facts given above. Do not invent certifications, origins, care claims or guarantees.',
++    '- Output the description text and nothing else.',
++  ].join('\n');
++}
+diff --git a/src/index.js b/src/index.js
+index a51d9c5..0baeb1e 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -5,5 +5,6 @@ export { createOutbox, SUPPORT_FROM } from './email/outbox.js';
+ export { greeting, SIGN_OFF } from './email/templates.js';
+ export { createReviewsApi, MAX_REPLY_LENGTH } from './reviews/api.js';
+ export { renderProductPage, createPageStore } from './catalog/page.js';
++export { publishProductDescription } from './catalog/describe.js';
+ export { createFeed } from './feed/feed.js';
+ export { createBlogStore } from './blog/store.js';
+diff --git a/test/describe.test.js b/test/describe.test.js
+new file mode 100644
+index 0000000..d6f50ad
+--- /dev/null
++++ b/test/describe.test.js
+@@ -0,0 +1,61 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { publishProductDescription, createPageStore } from '../src/index.js';
++import { mockModel } from './helpers/mock-model.js';
++
++test('publishes a page with the model text as escaped paragraphs', async () => {
++  const pages = createPageStore();
++  const model = mockModel(['A solid board for bread & cheese.\n\nOiled by hand, <b>food-safe</b>.']);
++  const { path, html } = await publishProductDescription('OB-30', { model, pages });
++
++  assert.equal(path, '/products/oak-serving-board');
++  assert.equal(pages.pages.get(path), html);
++  assert.match(html, /<section class="product__description">\n<p>A solid board for bread &amp; cheese\.<\/p>\n<p>Oiled by hand, &lt;b&gt;food-safe&lt;\/b&gt;\.<\/p>\n<\/section>/);
++  assert.doesNotMatch(html, /<b>food-safe<\/b>/);
++  assert.match(html, /<h1 class="product__name">Oak serving board<\/h1>/);
++});
++
++test('prompt includes name, materials, size and price, and the model is called once', async () => {
++  const pages = createPageStore();
++  const model = mockModel(['Text.']);
++  await publishProductDescription('LT-SAGE', { model, pages });
++
++  assert.equal(model.prompts.length, 1);
++  const prompt = model.prompts[0];
++  assert.match(prompt, /Linen throw, sage/);
++  assert.match(prompt, /100% stonewashed linen/);
++  assert.match(prompt, /130 x 170 cm/);
++  assert.match(prompt, /89\.00 EUR/);
++});
++
++test('blank lines and surrounding whitespace do not create empty paragraphs', async () => {
++  const pages = createPageStore();
++  const model = mockModel(['\n  First.  \n\n\n   \n\nSecond.\n']);
++  const { html } = await publishProductDescription('SM-4', { model, pages });
++  assert.equal((html.match(/<p>/g) ?? []).length, 2);
++  assert.match(html, /<p>First\.<\/p>\n<p>Second\.<\/p>/);
++});
++
++test('unknown sku throws PRODUCT_NOT_FOUND without calling the model or saving', async () => {
++  const pages = createPageStore();
++  const model = mockModel(['Text.']);
++  await assert.rejects(publishProductDescription('NOPE', { model, pages }), { code: 'PRODUCT_NOT_FOUND' });
++  assert.equal(model.prompts.length, 0);
++  assert.equal(pages.pages.size, 0);
++});
++
++test('model rejection throws and saves nothing', async () => {
++  const pages = createPageStore();
++  const model = mockModel([new Error('provider timeout')]);
++  await assert.rejects(publishProductDescription('WC-NAT', { model, pages }), /provider timeout/);
++  assert.equal(pages.pages.size, 0);
++});
++
++test('empty model text throws and keeps the current page', async () => {
++  const pages = createPageStore();
++  await pages.save('/products/wool-cushion-natural', '<old page>');
++  for (const reply of ['', '   \n\n  ']) {
++    await assert.rejects(publishProductDescription('WC-NAT', { model: mockModel([reply]), pages }));
++  }
++  assert.equal(pages.pages.get('/products/wool-cushion-natural'), '<old page>');
++});

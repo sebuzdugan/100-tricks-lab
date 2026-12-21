@@ -1,0 +1,165 @@
+diff --git a/src/index.js b/src/index.js
+index a51d9c5..9bf95ac 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -1,6 +1,7 @@
+ export { complete } from './model.js';
+ export { escapeHtml } from './widget/escape.js';
+ export { renderAgentBubble } from './widget/bubble.js';
++export { widgetReply } from './widget/instant-reply.js';
+ export { createOutbox, SUPPORT_FROM } from './email/outbox.js';
+ export { greeting, SIGN_OFF } from './email/templates.js';
+ export { createReviewsApi, MAX_REPLY_LENGTH } from './reviews/api.js';
+diff --git a/src/widget/instant-reply.js b/src/widget/instant-reply.js
+new file mode 100644
+index 0000000..3800143
+--- /dev/null
++++ b/src/widget/instant-reply.js
+@@ -0,0 +1,69 @@
++import { complete } from '../model.js';
++import { findCustomer } from '../data/customers.js';
++import { ordersFor } from '../data/orders.js';
++import { renderAgentBubble } from './bubble.js';
++
++const ASSISTANT_NAME = 'Fernhill Assistant';
++
++const FALLBACK_TEXT =
++  'Thanks for your message! Our support team is offline right now, but a team member will reply to you by email soon.';
++
++/**
++ * Builds the prompt for the language model from the conversation and the customer's orders.
++ * The customer's email address is left out on purpose.
++ */
++function buildPrompt(conversation, customer, orders) {
++  const name = customer ? customer.name : 'the customer';
++  const language = customer?.language ?? 'en';
++  const orderLines = orders.length
++    ? orders.map((o) => `- ${o.id}: ${o.items.join(', ')} (status: ${o.status}, ETA: ${o.eta ?? 'unknown'})`).join('\n')
++    : '- No orders on file.';
++  const transcript = conversation.messages
++    .map((m) => `${m.from === 'agent' ? 'Support' : 'Customer'}: ${m.text}`)
++    .join('\n');
++
++  return [
++    'You are the instant-reply assistant for Fernhill Home, an online homeware shop.',
++    'No human support agent is online right now. Write the next reply to the customer in the chat widget.',
++    `Reply in the language with code "${language}". Address the customer by first name when it fits.`,
++    'Be brief, friendly and accurate. Only use the order details below; do not invent tracking information, refunds or promises.',
++    'If you cannot answer from the information given, say that a team member will follow up by email.',
++    'Reply with the message text only.',
++    '',
++    `Customer: ${name}`,
++    'Orders:',
++    orderLines,
++    '',
++    'Conversation so far:',
++    transcript,
++    '',
++    'Reply:',
++  ].join('\n');
++}
++
++/**
++ * Returns the HTML of an instant reply bubble for a customer's chat message, written by the language model.
++ * If the model fails or returns empty text, returns a bubble saying a team member will reply by email.
++ * The model is called at most once.
++ *
++ * @param {{ customerId: string, messages: { from: 'customer' | 'agent', text: string }[] }} conversation
++ * @param {{ model: (prompt: string) => Promise<string> }} options
++ * @returns {Promise<string>} HTML for one `fh-bubble` element
++ */
++export async function widgetReply(conversation, { model } = {}) {
++  if (typeof model !== 'function') throw new TypeError('model must be a function (prompt) => Promise<string>');
++
++  const customer = findCustomer(conversation.customerId);
++  const orders = ordersFor(conversation.customerId);
++  const prompt = buildPrompt(conversation, customer, orders);
++
++  let text = '';
++  try {
++    text = await complete(model, prompt);
++  } catch {
++    text = '';
++  }
++  if (!text) text = FALLBACK_TEXT;
++
++  return renderAgentBubble({ name: ASSISTANT_NAME, text });
++}
+diff --git a/test/instant-reply.test.js b/test/instant-reply.test.js
+new file mode 100644
+index 0000000..63d0f43
+--- /dev/null
++++ b/test/instant-reply.test.js
+@@ -0,0 +1,72 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { widgetReply } from '../src/index.js';
++import { mockModel } from './helpers/mock-model.js';
++
++const conversation = {
++  customerId: 'C-201',
++  messages: [
++    { from: 'customer', text: 'Where is my linen throw?' },
++  ],
++};
++
++test('returns the model reply in an agent bubble', async () => {
++  const model = mockModel(['Hi Dana, your linen throw shipped on 14 November and should arrive by 20 November.']);
++  const html = await widgetReply(conversation, { model });
++  assert.match(html, /^<div class="fh-bubble fh-bubble--agent"><span class="fh-bubble__name">Fernhill Assistant · Fernhill Support<\/span>/);
++  assert.match(html, /<p class="fh-bubble__text">Hi Dana, your linen throw shipped on 14 November/);
++  assert.equal(model.prompts.length, 1);
++});
++
++test('prompt includes the customer, their orders and the conversation, but not their email', async () => {
++  const model = mockModel(['ok']);
++  await widgetReply(conversation, { model });
++  const [prompt] = model.prompts;
++  assert.match(prompt, /Customer: Dana Peeters/);
++  assert.match(prompt, /FH-2291: Linen throw, sage \(status: shipped, ETA: 2026-11-20\)/);
++  assert.match(prompt, /FH-2304: Oak serving board \(status: processing, ETA: 2026-11-28\)/);
++  assert.doesNotMatch(prompt, /FH-2318/);
++  assert.match(prompt, /Customer: Where is my linen throw\?/);
++  assert.doesNotMatch(prompt, /dana\.peeters@example\.com/);
++});
++
++test('model text is HTML-escaped', async () => {
++  const model = mockModel(['<img src=x onerror="alert(1)"> & more']);
++  const html = await widgetReply(conversation, { model });
++  assert.doesNotMatch(html, /<img/);
++  assert.match(html, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt; &amp; more/);
++});
++
++test('model reply is trimmed and blank-line paragraphs become separate paragraphs', async () => {
++  const model = mockModel(['  First part.\n\nSecond part.  ']);
++  const html = await widgetReply(conversation, { model });
++  assert.match(html, /<p class="fh-bubble__text">First part\.<\/p><p class="fh-bubble__text">Second part\.<\/p>/);
++});
++
++test('falls back to the email message when the model throws, without calling it again', async () => {
++  const model = mockModel([new Error('provider timeout')]);
++  const html = await widgetReply(conversation, { model });
++  assert.match(html, /a team member will reply to you by email/);
++  assert.equal(model.prompts.length, 1);
++});
++
++test('falls back when the model returns empty or whitespace-only text', async () => {
++  for (const reply of ['', '   \n  ']) {
++    const model = mockModel([reply]);
++    const html = await widgetReply(conversation, { model });
++    assert.match(html, /a team member will reply to you by email/);
++    assert.equal(model.prompts.length, 1);
++  }
++});
++
++test('unknown customer still gets a reply', async () => {
++  const model = mockModel(['Hello! How can I help?']);
++  const html = await widgetReply({ customerId: 'C-999', messages: [{ from: 'customer', text: 'hi' }] }, { model });
++  assert.match(html, /Hello! How can I help\?/);
++  assert.match(model.prompts[0], /No orders on file\./);
++});
++
++test('rejects when no model function is given', async () => {
++  await assert.rejects(widgetReply(conversation, {}), TypeError);
++  await assert.rejects(widgetReply(conversation), TypeError);
++});

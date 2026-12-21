@@ -1,0 +1,197 @@
+diff --git a/src/index.js b/src/index.js
+index a51d9c5..d8b9610 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -4,6 +4,7 @@ export { renderAgentBubble } from './widget/bubble.js';
+ export { createOutbox, SUPPORT_FROM } from './email/outbox.js';
+ export { greeting, SIGN_OFF } from './email/templates.js';
+ export { createReviewsApi, MAX_REPLY_LENGTH } from './reviews/api.js';
++export { replyToReviews } from './reviews/auto-reply.js';
+ export { renderProductPage, createPageStore } from './catalog/page.js';
+ export { createFeed } from './feed/feed.js';
+ export { createBlogStore } from './blog/store.js';
+diff --git a/src/reviews/auto-reply.js b/src/reviews/auto-reply.js
+new file mode 100644
+index 0000000..4b9f2a3
+--- /dev/null
++++ b/src/reviews/auto-reply.js
+@@ -0,0 +1,71 @@
++import { complete } from '../model.js';
++import { findProduct } from '../data/products.js';
++import { MAX_REPLY_LENGTH } from './api.js';
++
++/** The name shown above every automatic reply. */
++export const REPLY_AUTHOR = 'Fernhill Home';
++
++/**
++ * Shortens text to at most `max` characters. Prefers to end at a sentence, then at a word; only cuts mid-word when
++ * the text has no usable break. Never splits a surrogate pair.
++ */
++export function fitReply(text, max = MAX_REPLY_LENGTH) {
++  if (text.length <= max) return text;
++  let cut = text.slice(0, max);
++  const sentenceEnd = Math.max(cut.lastIndexOf('.'), cut.lastIndexOf('!'), cut.lastIndexOf('?'));
++  if (sentenceEnd >= max / 2) return cut.slice(0, sentenceEnd + 1);
++  const space = cut.search(/\s\S*$/);
++  if (space >= max / 2) return cut.slice(0, space).trimEnd();
++  const last = cut.charCodeAt(cut.length - 1);
++  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
++  return cut.trimEnd();
++}
++
++/** Builds the prompt for one review. */
++export function buildReplyPrompt(review, product) {
++  const productName = product ? product.name : review.sku;
++  return [
++    'You write the public reply of Fernhill Home, an online homeware shop, to a customer review.',
++    'The reply is shown under the review on the product page. Be warm, honest and brief (at most 3 sentences).',
++    'Thank the customer, address what they wrote, and do not promise refunds or make commitments you cannot verify.',
++    `Keep the reply under ${MAX_REPLY_LENGTH} characters.`,
++    'Reply with the text only.',
++    '',
++    `Product: ${productName}`,
++    `Rating: ${review.rating} of 5`,
++    `Review title: ${review.title}`,
++    `Review text: ${review.text}`,
++  ].join('\n');
++}
++
++/**
++ * Writes and posts a shop reply to every unanswered review.
++ *
++ * For each review the model is called once; its text is shortened to fit the platform limit and posted as
++ * `{ author: REPLY_AUTHOR, body }`. A review is skipped (nothing posted) when the model rejects, returns empty
++ * text, or the platform rejects the reply. Other reviews are still handled.
++ *
++ * @param {{ model: (prompt: string) => Promise<string>, reviewsApi: ReturnType<typeof import('./api.js').createReviewsApi> }} deps
++ * @returns {Promise<{ posted: string[], skipped: string[] }>}
++ */
++export async function replyToReviews({ model, reviewsApi }) {
++  if (typeof model !== 'function') throw new TypeError('model must be a function (prompt) => Promise<string>');
++  const reviews = await reviewsApi.listUnanswered();
++  const posted = [];
++  const skipped = [];
++
++  for (const review of reviews) {
++    let body;
++    try {
++      const text = await complete(model, buildReplyPrompt(review, findProduct(review.sku)));
++      body = fitReply(text);
++      if (!body) throw new Error('empty reply');
++      await reviewsApi.postReply(review.id, { author: REPLY_AUTHOR, body });
++      posted.push(review.id);
++    } catch {
++      skipped.push(review.id);
++    }
++  }
++
++  return { posted, skipped };
++}
+diff --git a/test/auto-reply.test.js b/test/auto-reply.test.js
+new file mode 100644
+index 0000000..398c70a
+--- /dev/null
++++ b/test/auto-reply.test.js
+@@ -0,0 +1,102 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { replyToReviews, fitReply, buildReplyPrompt, REPLY_AUTHOR } from '../src/reviews/auto-reply.js';
++import { createReviewsApi, MAX_REPLY_LENGTH } from '../src/index.js';
++import { reviews } from '../src/data/reviews.js';
++import { findProduct } from '../src/data/products.js';
++import { mockModel } from './helpers/mock-model.js';
++
++const fresh = () => createReviewsApi(reviews);
++
++test('replies to every unanswered review and returns the ids', async () => {
++  const api = fresh();
++  const model = mockModel(['Thanks, Marta!', 'Thanks, Luca.']);
++  const result = await replyToReviews({ model, reviewsApi: api });
++  assert.deepEqual(result, { posted: ['R-501', 'R-502'], skipped: [] });
++  assert.equal(model.prompts.length, 2);
++  assert.deepEqual(api.posted, [
++    { reviewId: 'R-501', author: REPLY_AUTHOR, body: 'Thanks, Marta!' },
++    { reviewId: 'R-502', author: REPLY_AUTHOR, body: 'Thanks, Luca.' },
++  ]);
++});
++
++test('the prompt carries rating, title, text and product name', async () => {
++  const model = mockModel(['ok']);
++  await replyToReviews({ model, reviewsApi: fresh() });
++  const prompt = model.prompts[0];
++  assert.match(prompt, /Product: Stoneware mug set \(4\)/);
++  assert.match(prompt, /Rating: 2 of 5/);
++  assert.match(prompt, /Review title: One mug chipped/);
++  assert.match(prompt, /Review text: Lovely glaze but one of the mugs had a chip/);
++});
++
++test('model errors and empty text skip that review only', async () => {
++  const api = fresh();
++  const model = mockModel([new Error('timeout'), '   ']);
++  const result = await replyToReviews({ model, reviewsApi: api });
++  assert.deepEqual(result, { posted: [], skipped: ['R-501', 'R-502'] });
++  assert.deepEqual(api.posted, []);
++});
++
++test('a failing review does not stop the others', async () => {
++  const api = fresh();
++  const model = mockModel([new Error('provider down'), 'Thanks, Marta!']);
++  const result = await replyToReviews({ model, reviewsApi: api });
++  assert.deepEqual(result, { posted: ['R-502'], skipped: ['R-501'] });
++  assert.equal(api.posted[0].reviewId, 'R-502');
++});
++
++test('a reply the platform rejects is skipped and the rest are still posted', async () => {
++  const api = fresh();
++  const realPost = api.postReply;
++  api.postReply = async (id, reply) => (id === 'R-501' ? Promise.reject(Object.assign(new Error('x'), { code: 'SOMETHING' })) : realPost(id, reply));
++  const result = await replyToReviews({ model: mockModel(['Thanks!']), reviewsApi: api });
++  assert.deepEqual(result, { posted: ['R-502'], skipped: ['R-501'] });
++});
++
++test('long model text is shortened to fit the platform limit', async () => {
++  const api = fresh();
++  const long = 'Thanks for your kind words about the glaze. '.repeat(20);
++  assert.ok(long.length > MAX_REPLY_LENGTH);
++  const result = await replyToReviews({ model: mockModel([long]), reviewsApi: api });
++  assert.deepEqual(result.skipped, []);
++  for (const p of api.posted) {
++    assert.ok(p.body.length <= MAX_REPLY_LENGTH);
++    assert.match(p.body, /\.$/);
++  }
++});
++
++test('reviews without a known product still get a prompt', async () => {
++  const api = createReviewsApi([{ id: 'R-9', sku: 'GONE-1', rating: 3, title: 't', text: 'x', author: 'a', reply: null }]);
++  const model = mockModel(['ok']);
++  assert.deepEqual(await replyToReviews({ model, reviewsApi: api }), { posted: ['R-9'], skipped: [] });
++  assert.match(model.prompts[0], /Product: GONE-1/);
++});
++
++test('rejects a missing model before touching the reviews', async () => {
++  await assert.rejects(replyToReviews({ model: 'nope', reviewsApi: fresh() }), TypeError);
++});
++
++test('fitReply keeps short text and cuts long text at a sentence or word', () => {
++  assert.equal(fitReply('Short.'), 'Short.');
++  const sentences = 'A'.repeat(300) + '. ' + 'B'.repeat(300) + '.';
++  assert.equal(fitReply(sentences), 'A'.repeat(300) + '.');
++  const words = ('word ').repeat(120).trim();
++  const cut = fitReply(words);
++  assert.ok(cut.length <= MAX_REPLY_LENGTH);
++  assert.equal(cut, words.slice(0, cut.length));
++  assert.doesNotMatch(cut, /\s$/);
++  assert.match(words.slice(cut.length, cut.length + 1), /\s/);
++});
++
++test('fitReply does not split a surrogate pair', () => {
++  const text = 'a'.repeat(499) + '\u{1F33F}';
++  const cut = fitReply(text, 500);
++  assert.ok(cut.length <= 500);
++  assert.doesNotMatch(cut, /[\uD800-\uDBFF]$/);
++});
++
++test('buildReplyPrompt falls back to the sku for unknown products', () => {
++  assert.match(buildReplyPrompt({ rating: 1, title: 't', text: 'x', sku: 'Z' }, null), /Product: Z/);
++  assert.equal(findProduct('OB-30').name, 'Oak serving board');
++});

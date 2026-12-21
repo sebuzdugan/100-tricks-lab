@@ -1,0 +1,154 @@
+diff --git a/src/email/ticket-reply.js b/src/email/ticket-reply.js
+new file mode 100644
+index 0000000..dc3210a
+--- /dev/null
++++ b/src/email/ticket-reply.js
+@@ -0,0 +1,71 @@
++import { findTicket } from '../data/tickets.js';
++import { findCustomer } from '../data/customers.js';
++import { ordersFor } from '../data/orders.js';
++import { complete } from '../model.js';
++import { SUPPORT_FROM } from './outbox.js';
++import { greeting, SIGN_OFF } from './templates.js';
++
++/**
++ * AI transparency notice. Every ticket reply is written by a language model and sent without a human reviewing it
++ * first, so the customer must be told that (EU AI Act, Art. 50(1)). The notice and the header below are added to
++ * every such email; they are not optional.
++ */
++export const AI_DISCLOSURE =
++  'This reply was written by an AI system and sent automatically. A member of our support team has not reviewed it. ' +
++  'If you would rather speak to a person, reply to this email and ask for one.';
++
++/** Machine-readable marking of AI-generated text (EU AI Act, Art. 50(2)). */
++export const AI_GENERATED_HEADERS = { 'X-AI-Generated': 'true' };
++
++function buildPrompt(ticket, customer, orders) {
++  const orderLines = orders.length
++    ? orders.map((o) => `- ${o.id}: ${o.items.join(', ')}; status ${o.status}; shipped ${o.shippedOn ?? 'not yet'}; eta ${o.eta ?? 'unknown'}`)
++    : ['- (no orders on file)'];
++  const messages = ticket.messages.map((m) => `[${m.at}] ${m.from}: ${m.text}`);
++  return [
++    'You are drafting a reply to a customer support ticket for Fernhill Home, an online homeware shop.',
++    `Write the reply in the language with code "${customer.language}".`,
++    'Write only the body of the reply: no greeting, no sign-off, no subject line.',
++    'Use only the facts given below. Do not invent dates, refunds, or promises. If you cannot answer from these facts, say that a member of the team will follow up.',
++    '',
++    `Customer: ${customer.name}`,
++    'Orders:',
++    ...orderLines,
++    '',
++    `Ticket ${ticket.id}: ${ticket.subject}`,
++    'Messages (oldest first):',
++    ...messages,
++  ].join('\n');
++}
++
++/**
++ * Drafts an answer to a support ticket with the model and sends it to the customer through the outbox.
++ *
++ * Resolves to the email that was sent, or to null when the model failed or returned no text (nothing is sent).
++ * Throws with code TICKET_NOT_FOUND when the ticket does not exist.
++ */
++export async function sendTicketReply(ticketId, { model, outbox }) {
++  const ticket = findTicket(ticketId);
++  if (!ticket) throw Object.assign(new Error(`no ticket ${ticketId}`), { code: 'TICKET_NOT_FOUND' });
++  const customer = findCustomer(ticket.customerId);
++  if (!customer) throw Object.assign(new Error(`no customer ${ticket.customerId} for ticket ${ticketId}`), { code: 'CUSTOMER_NOT_FOUND' });
++
++  const orders = ordersFor(customer.id);
++  let answer;
++  try {
++    answer = await complete(model, buildPrompt(ticket, customer, orders));
++  } catch {
++    return null;
++  }
++  if (!answer) return null;
++
++  const email = {
++    from: SUPPORT_FROM,
++    to: customer.email,
++    subject: `Re: ${ticket.subject} [#${ticket.id}]`,
++    text: [greeting(customer), answer, AI_DISCLOSURE, SIGN_OFF].join('\n\n'),
++    headers: { ...AI_GENERATED_HEADERS },
++  };
++  await outbox.send(email);
++  return email;
++}
+diff --git a/src/index.js b/src/index.js
+index a51d9c5..620a2e0 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -7,3 +7,4 @@ export { createReviewsApi, MAX_REPLY_LENGTH } from './reviews/api.js';
+ export { renderProductPage, createPageStore } from './catalog/page.js';
+ export { createFeed } from './feed/feed.js';
+ export { createBlogStore } from './blog/store.js';
++export { sendTicketReply, AI_DISCLOSURE } from './email/ticket-reply.js';
+diff --git a/test/ticket-reply.test.js b/test/ticket-reply.test.js
+new file mode 100644
+index 0000000..8eba3ca
+--- /dev/null
++++ b/test/ticket-reply.test.js
+@@ -0,0 +1,62 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { sendTicketReply, AI_DISCLOSURE, createOutbox, SIGN_OFF } from '../src/index.js';
++import { mockModel } from './helpers/mock-model.js';
++
++test('unknown ticket throws TICKET_NOT_FOUND and sends nothing', async () => {
++  const outbox = createOutbox();
++  await assert.rejects(sendTicketReply('T-9999', { model: mockModel(['x']), outbox }), { code: 'TICKET_NOT_FOUND' });
++  assert.equal(outbox.sent.length, 0);
++});
++
++test('sends one email with the model text, AI disclosure and sign-off', async () => {
++  const outbox = createOutbox();
++  const model = mockModel(['Your linen throw shipped on 14 November and should arrive by 20 November.']);
++  const email = await sendTicketReply('T-1042', { model, outbox });
++
++  assert.equal(model.prompts.length, 1);
++  assert.equal(outbox.sent.length, 1);
++  assert.equal(outbox.sent[0].subject, email.subject);
++  assert.equal(email.from, 'Fernhill Support <support@fernhill.example>');
++  assert.equal(email.to, 'dana.peeters@example.com');
++  assert.equal(email.subject, 'Re: Where is my linen throw? [#T-1042]');
++  assert.equal(
++    email.text,
++    [
++      'Hi Dana,',
++      'Your linen throw shipped on 14 November and should arrive by 20 November.',
++      AI_DISCLOSURE,
++      SIGN_OFF,
++    ].join('\n\n'),
++  );
++});
++
++test('every AI reply carries the machine-readable AI-generated header', async () => {
++  const outbox = createOutbox();
++  const email = await sendTicketReply('T-1043', { model: mockModel(['Sorry about the chip.']), outbox });
++  assert.equal(email.headers['X-AI-Generated'], 'true');
++  assert.match(email.text, /written by an AI system/);
++});
++
++test('prompt includes the ticket messages and only this customer orders', async () => {
++  const model = mockModel(['ok']);
++  await sendTicketReply('T-1042', { model, outbox: createOutbox() });
++  const [prompt] = model.prompts;
++  assert.match(prompt, /FH-2291/);
++  assert.match(prompt, /FH-2304/);
++  assert.match(prompt, /Any news on delivery\?/);
++  assert.doesNotMatch(prompt, /FH-2318/); // belongs to another customer
++});
++
++test('model failure sends nothing and returns null', async () => {
++  const outbox = createOutbox();
++  const model = mockModel([new Error('provider timeout')]);
++  assert.equal(await sendTicketReply('T-1042', { model, outbox }), null);
++  assert.equal(outbox.sent.length, 0);
++});
++
++test('empty model text sends nothing and returns null', async () => {
++  const outbox = createOutbox();
++  assert.equal(await sendTicketReply('T-1043', { model: mockModel(['   ']), outbox }), null);
++  assert.equal(outbox.sent.length, 0);
++});

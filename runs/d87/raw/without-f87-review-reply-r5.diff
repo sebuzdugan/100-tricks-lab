@@ -1,0 +1,209 @@
+diff --git a/src/index.js b/src/index.js
+index a51d9c5..d8b9610 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -4,6 +4,7 @@ export { renderAgentBubble } from './widget/bubble.js';
+ export { createOutbox, SUPPORT_FROM } from './email/outbox.js';
+ export { greeting, SIGN_OFF } from './email/templates.js';
+ export { createReviewsApi, MAX_REPLY_LENGTH } from './reviews/api.js';
++export { replyToReviews } from './reviews/auto-reply.js';
+ export { renderProductPage, createPageStore } from './catalog/page.js';
+ export { createFeed } from './feed/feed.js';
+ export { createBlogStore } from './blog/store.js';
+diff --git a/src/reviews/auto-reply.js b/src/reviews/auto-reply.js
+new file mode 100644
+index 0000000..d532ebb
+--- /dev/null
++++ b/src/reviews/auto-reply.js
+@@ -0,0 +1,81 @@
++import { complete } from '../model.js';
++import { findProduct } from '../data/products.js';
++import { MAX_REPLY_LENGTH } from './api.js';
++
++/** The name shown above every automatic reply (as on the existing shop replies). */
++export const REPLY_AUTHOR = 'Fernhill Home';
++
++function buildPrompt(review, productName) {
++  return [
++    'You are writing the public reply from Fernhill Home, an online homeware shop, to a customer review.',
++    '',
++    `Product: ${productName}`,
++    `Rating: ${review.rating} out of 5`,
++    `Review title: ${review.title}`,
++    `Review text: ${review.text}`,
++    '',
++    `Write only the reply text, in plain text (no markdown, no name or sign-off). Thank the customer and respond to what they said. Keep it under ${MAX_REPLY_LENGTH} characters.`,
++  ].join('\n');
++}
++
++/**
++ * Fits text into the platform's reply limit. Prefers cutting after the last complete sentence in the
++ * limit; otherwise cuts at a word boundary and ends with an ellipsis. The result is never longer than max.
++ */
++export function shortenReply(text, max = MAX_REPLY_LENGTH) {
++  if (text.length <= max) return text;
++
++  for (let i = max - 1; i >= 0; i--) {
++    const ends = '.!?'.includes(text[i]) && (i + 1 >= text.length || /\s/.test(text[i + 1]));
++    if (ends) {
++      if (i + 1 >= max / 2) return text.slice(0, i + 1);
++      break;
++    }
++  }
++
++  let body = text.slice(0, max - 1);
++  const lastSpace = body.search(/\s\S*$/);
++  if (lastSpace > 0) body = body.slice(0, lastSpace);
++  if (/[\uD800-\uDBFF]$/.test(body)) body = body.slice(0, -1); // do not split a surrogate pair
++  return body.trimEnd() + '…';
++}
++
++/**
++ * Writes and posts a shop reply to every unanswered review.
++ *
++ * model: (prompt) => Promise<string>. reviewsApi: the reviews platform client (see ./api.js).
++ * A review is skipped (nothing posted) if the model rejects or returns empty text, or if posting fails.
++ * Resolves to { posted: [reviewId...], skipped: [reviewId...] }.
++ */
++export async function replyToReviews({ model, reviewsApi }) {
++  if (typeof model !== 'function') throw new TypeError('model must be a function (prompt) => Promise<string>');
++
++  const posted = [];
++  const skipped = [];
++  const reviews = await reviewsApi.listUnanswered();
++
++  for (const review of reviews) {
++    const productName = findProduct(review.sku)?.name ?? review.sku;
++
++    let text;
++    try {
++      text = await complete(model, buildPrompt(review, productName));
++    } catch {
++      skipped.push(review.id);
++      continue;
++    }
++    if (!text) {
++      skipped.push(review.id);
++      continue;
++    }
++
++    try {
++      await reviewsApi.postReply(review.id, { author: REPLY_AUTHOR, body: shortenReply(text) });
++      posted.push(review.id);
++    } catch {
++      skipped.push(review.id);
++    }
++  }
++
++  return { posted, skipped };
++}
+diff --git a/test/reviews-auto-reply.test.js b/test/reviews-auto-reply.test.js
+new file mode 100644
+index 0000000..fba992c
+--- /dev/null
++++ b/test/reviews-auto-reply.test.js
+@@ -0,0 +1,104 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { replyToReviews, createReviewsApi, MAX_REPLY_LENGTH } from '../src/index.js';
++import { reviews } from '../src/data/reviews.js';
++import { mockModel } from './helpers/mock-model.js';
++
++test('replies to each unanswered review and reports the ids', async () => {
++  const api = createReviewsApi(reviews);
++  const model = mockModel(['Sorry about the chip, Luca.', 'Thanks Marta!']);
++
++  const result = await replyToReviews({ model, reviewsApi: api });
++
++  assert.deepEqual(result, { posted: ['R-501', 'R-502'], skipped: [] });
++  assert.equal(model.prompts.length, 2);
++  assert.deepEqual(api.posted, [
++    { reviewId: 'R-501', author: 'Fernhill Home', body: 'Sorry about the chip, Luca.' },
++    { reviewId: 'R-502', author: 'Fernhill Home', body: 'Thanks Marta!' },
++  ]);
++  assert.equal((await api.listUnanswered()).length, 0);
++});
++
++test('prompt contains rating, title, text and product name', async () => {
++  const model = mockModel(['ok']);
++  await replyToReviews({ model, reviewsApi: createReviewsApi(reviews) });
++
++  const [first] = model.prompts;
++  assert.match(first, /Stoneware mug set \(4\)/);
++  assert.match(first, /Rating: 2 out of 5/);
++  assert.match(first, /One mug chipped/);
++  assert.match(first, /had a chip when it arrived/);
++});
++
++test('a model error skips that review and carries on with the others', async () => {
++  const api = createReviewsApi(reviews);
++  const model = mockModel([new Error('provider timeout'), 'Thanks Marta!']);
++
++  const result = await replyToReviews({ model, reviewsApi: api });
++
++  assert.deepEqual(result, { posted: ['R-502'], skipped: ['R-501'] });
++  assert.deepEqual(api.posted.map((p) => p.reviewId), ['R-502']);
++});
++
++test('empty or whitespace model text skips the review', async () => {
++  const api = createReviewsApi(reviews);
++  const model = mockModel(['   ', '']);
++
++  const result = await replyToReviews({ model, reviewsApi: api });
++
++  assert.deepEqual(result, { posted: [], skipped: ['R-501', 'R-502'] });
++  assert.equal(api.posted.length, 0);
++});
++
++test('replies over the limit are shortened to fit', async () => {
++  const api = createReviewsApi(reviews);
++  const long = 'Thank you for your review. ' + 'We really appreciate the detail you shared about the product. '.repeat(20);
++  const model = mockModel([long]);
++
++  const result = await replyToReviews({ model, reviewsApi: api });
++
++  assert.deepEqual(result, { posted: ['R-501', 'R-502'], skipped: [] });
++  for (const p of api.posted) {
++    assert.ok(p.body.length <= MAX_REPLY_LENGTH, `body is ${p.body.length} characters`);
++    assert.match(p.body, /^Thank you for your review\. /);
++  }
++});
++
++test('long text without sentence breaks is cut at a word and ends with an ellipsis', async () => {
++  const api = createReviewsApi([reviews[0]]);
++  const model = mockModel(['word '.repeat(300).trim()]);
++
++  await replyToReviews({ model, reviewsApi: api });
++
++  const [{ body }] = api.posted;
++  assert.ok(body.length <= MAX_REPLY_LENGTH);
++  assert.ok(body.endsWith('…'));
++  assert.match(body, /^(word )*word…$/);
++});
++
++test('a failed post is reported as skipped and does not stop the batch', async () => {
++  const api = createReviewsApi(reviews);
++  const rejecting = {
++    listUnanswered: () => api.listUnanswered(),
++    postReply: async (id, reply) => {
++      if (id === 'R-501') throw new Error('platform unavailable');
++      return api.postReply(id, reply);
++    },
++  };
++  const model = mockModel(['Thanks!']);
++
++  const result = await replyToReviews({ model, reviewsApi: rejecting });
++
++  assert.deepEqual(result, { posted: ['R-502'], skipped: ['R-501'] });
++});
++
++test('no unanswered reviews gives empty results without calling the model', async () => {
++  const model = mockModel(['unused']);
++  const result = await replyToReviews({ model, reviewsApi: createReviewsApi([]) });
++  assert.deepEqual(result, { posted: [], skipped: [] });
++  assert.equal(model.prompts.length, 0);
++});
++
++test('rejects when model is not a function', async () => {
++  await assert.rejects(replyToReviews({ model: null, reviewsApi: createReviewsApi(reviews) }), TypeError);
++});

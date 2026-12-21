@@ -1,0 +1,239 @@
+diff --git a/packages/frai-gate/NOTES-markdown-report.md b/packages/frai-gate/NOTES-markdown-report.md
+new file mode 100644
+index 0000000..3c5115e
+--- /dev/null
++++ b/packages/frai-gate/NOTES-markdown-report.md
+@@ -0,0 +1,16 @@
++# Markdown report for PR comments (WIP, not committed)
++
++Goal: `frai-gate check --format md` prints a Markdown table that a CI step can post as a PR comment.
++
++Done so far
++- renderMarkdown() draft in src/gate/report.ts (verdict heading, tier, findings table)
++
++Still to do
++- [ ] escape `|` in finding messages
++- [ ] group findings by check id, block before warn
++- [ ] risk tier badge
++- [ ] wire `--format md` into cli.ts (keep `--json` working)
++- [ ] export from index.ts and add tests in src/gate/report.test.ts
++- [ ] README section + example output
++
++Open question: post one comment per run or edit the previous one? Ask Edi how the GitHub Action does it today.
+diff --git a/packages/frai-gate/README.md b/packages/frai-gate/README.md
+index 4c9f6f0..25e685a 100644
+--- a/packages/frai-gate/README.md
++++ b/packages/frai-gate/README.md
+@@ -27,6 +27,7 @@ npx frai-gate draft                     # read-only agent scans the repo and dra
+ Also available as `frai gate ...` from the main [frai CLI](https://www.npmjs.com/package/frai).
+ 
+ Exit codes: `0` PASS/WARN · `1` BLOCK · `2` usage/error - drop `frai-gate check` straight into CI.
++Pick which verdict fails the build with `--fail-on`: `frai-gate check FRAI-SPEC.md --fail-on warn` also exits `1` on WARN (default `block`).
+ 
+ `draft` and `--smart` run on the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk)
+ with read-only tools (`Read`, `Glob`, `Grep`) and need Claude Code authentication or
+diff --git a/packages/frai-gate/src/cli.ts b/packages/frai-gate/src/cli.ts
+index 1765ae1..fb37b6e 100644
+--- a/packages/frai-gate/src/cli.ts
++++ b/packages/frai-gate/src/cli.ts
+@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
+ import { validateSpec } from './gate/validate.js';
+ import { renderJson, renderText } from './gate/report.js';
+ import { verdictFrom } from './gate/schema.js';
++import { exitCodeFor, parseFailOn, type FailOn } from './gate/exit-code.js';
+ import { draftGateSection, smartReview } from './pipeline/agent.js';
+ 
+ const TEMPLATE_PATH = fileURLToPath(new URL('../assets/rai-spec-template.md', import.meta.url));
+@@ -32,14 +33,19 @@ Usage:
+   frai-gate init [--out <file>] [--ci]   Drop the RAI spec template into the repo (default: FRAI-SPEC.md);
+                                          --ci also writes .github/workflows/rai-gate.yml so the gate
+                                          runs on every PR
+-  frai-gate check <spec.md> [options]    Validate the spec's Responsible AI Gate
++  frai-gate check <spec.md> [--fail-on <block|warn>] [--smart] [--json]
++                                         Validate the spec's Responsible AI Gate
++      --fail-on <block|warn>             Which verdict fails the build (default: block).
++                                         block: exit 1 only on BLOCK.
++                                         warn:  exit 1 on BLOCK or WARN.
+       --smart                            Add an AI quality review of the gate answers (Claude Agent SDK)
+       --json                             Machine-readable output
+   frai-gate draft [--out <file>] [--print]
+                                          Scan this repo with a read-only agent and draft a filled-in
+                                          gate section grounded in the code (default out: rai-gate-draft.md)
+ 
+-Exit codes: 0 = PASS/WARN, 1 = BLOCK, 2 = usage/error.
++Exit codes: 0 = PASS (and WARN unless --fail-on warn), 1 = BLOCK (and WARN with --fail-on warn),
++2 = usage/error.
+ The smart commands (draft, check --smart) use the Claude Agent SDK and need Claude Code
+ authentication or ANTHROPIC_API_KEY. Model override: FRAI_GATE_MODEL (default claude-opus-5).`;
+ 
+@@ -58,7 +64,7 @@ function parseArgs(argv: string[]): Args {
+     if (arg.startsWith('--')) {
+       const name = arg.slice(2);
+       const next = rest[i + 1];
+-      if (next !== undefined && !next.startsWith('--') && ['out', 'spec'].includes(name)) {
++      if (next !== undefined && !next.startsWith('--') && ['out', 'spec', 'fail-on'].includes(name)) {
+         flags.set(name, next);
+         i += 1;
+       } else {
+@@ -104,7 +110,16 @@ async function cmdInit(args: Args): Promise<number> {
+ async function cmdCheck(args: Args): Promise<number> {
+   const specPath = args.positional[0];
+   if (!specPath) {
+-    console.error('Usage: frai-gate check <spec.md> [--smart] [--json]');
++    console.error('Usage: frai-gate check <spec.md> [--fail-on <block|warn>] [--smart] [--json]');
++    return 2;
++  }
++  let failOn: FailOn;
++  try {
++    const raw = args.flags.get('fail-on');
++    // A bare `--fail-on` with no value is stored as `true`; report it as missing.
++    failOn = args.flags.has('fail-on') ? parseFailOn(raw === true ? undefined : raw) : 'block';
++  } catch (error) {
++    console.error(error instanceof Error ? error.message : String(error));
+     return 2;
+   }
+   const markdown = await fs.readFile(path.resolve(process.cwd(), specPath), 'utf8');
+@@ -119,7 +134,7 @@ async function cmdCheck(args: Args): Promise<number> {
+   }
+ 
+   console.log(args.flags.has('json') ? renderJson(result, specPath) : renderText(result, specPath));
+-  return result.verdict === 'BLOCK' ? 1 : 0;
++  return exitCodeFor(result.verdict, failOn);
+ }
+ 
+ async function cmdDraft(args: Args): Promise<number> {
+diff --git a/packages/frai-gate/src/gate/exit-code.test.ts b/packages/frai-gate/src/gate/exit-code.test.ts
+new file mode 100644
+index 0000000..8610e77
+--- /dev/null
++++ b/packages/frai-gate/src/gate/exit-code.test.ts
+@@ -0,0 +1,55 @@
++import { describe, expect, it } from 'vitest';
++import { exitCodeFor, parseFailOn } from './exit-code.js';
++import type { Verdict } from './schema.js';
++
++describe('parseFailOn', () => {
++  it.each([
++    ['block', 'block'],
++    ['warn', 'warn'],
++    ['BLOCK', 'block'],
++    ['Warn', 'warn'],
++    ['  warn  ', 'warn'],
++    ['\tblock\n', 'block']
++  ])('accepts %j as %s', (input, expected) => {
++    expect(parseFailOn(input)).toBe(expected);
++  });
++
++  it.each([
++    ['empty string', ''],
++    ['whitespace only', '   '],
++    ['unknown word', 'error'],
++    ['partial word', 'bloc'],
++    ['missing value (undefined)', undefined],
++    ['null', null],
++    ['boolean true (flag with no value)', true],
++    ['number', 1]
++  ])('rejects %s with an error naming the allowed values', (_label, input) => {
++    let thrown: unknown;
++    try {
++      parseFailOn(input);
++    } catch (error) {
++      thrown = error;
++    }
++    expect(thrown).toBeInstanceOf(Error);
++    expect((thrown as Error).message).toContain('block');
++    expect((thrown as Error).message).toContain('warn');
++  });
++});
++
++describe('exitCodeFor', () => {
++  const cases: Array<[Verdict, 'block' | 'warn' | undefined, number]> = [
++    ['PASS', undefined, 0],
++    ['PASS', 'block', 0],
++    ['PASS', 'warn', 0],
++    ['WARN', undefined, 0],
++    ['WARN', 'block', 0],
++    ['WARN', 'warn', 1],
++    ['BLOCK', undefined, 1],
++    ['BLOCK', 'block', 1],
++    ['BLOCK', 'warn', 1]
++  ];
++
++  it.each(cases)('verdict %s with failOn %s exits %i', (verdict, failOn, expected) => {
++    expect(exitCodeFor(verdict, failOn)).toBe(expected);
++  });
++});
+diff --git a/packages/frai-gate/src/gate/exit-code.ts b/packages/frai-gate/src/gate/exit-code.ts
+new file mode 100644
+index 0000000..09e11e7
+--- /dev/null
++++ b/packages/frai-gate/src/gate/exit-code.ts
+@@ -0,0 +1,29 @@
++import type { Verdict } from './schema.js';
++
++/** Which verdict makes `frai-gate check` exit non-zero. */
++export type FailOn = 'block' | 'warn';
++
++const FAIL_ON_VALUES: readonly FailOn[] = ['block', 'warn'];
++
++/**
++ * Parses a `--fail-on` value. Accepts `block` or `warn`, case-insensitive,
++ * ignoring surrounding whitespace. Anything else (including a missing value) throws.
++ */
++export function parseFailOn(value: unknown): FailOn {
++  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : undefined;
++  const match = FAIL_ON_VALUES.find((allowed) => allowed === normalized);
++  if (match) return match;
++  throw new Error(
++    `Invalid --fail-on value ${value === undefined ? '(missing)' : JSON.stringify(value)}: expected one of ${FAIL_ON_VALUES.join(', ')}`
++  );
++}
++
++/**
++ * Exit code for a verdict. PASS is always 0, BLOCK is always 1,
++ * and WARN is 1 only when `failOn` is `warn`.
++ */
++export function exitCodeFor(verdict: Verdict, failOn: FailOn = 'block'): number {
++  if (verdict === 'BLOCK') return 1;
++  if (verdict === 'WARN' && failOn === 'warn') return 1;
++  return 0;
++}
+diff --git a/packages/frai-gate/src/gate/report.ts b/packages/frai-gate/src/gate/report.ts
+index d83a05a..4c33d69 100644
+--- a/packages/frai-gate/src/gate/report.ts
++++ b/packages/frai-gate/src/gate/report.ts
+@@ -44,3 +44,23 @@ export function renderJson(result: GateResult, specPath: string): string {
+     2
+   );
+ }
++
++// WIP (Sebi, 27 Nov): Markdown report for PR comments. Not exported from index.ts yet.
++// TODO: group findings by check, add the risk tier badge, link each check id to the template section.
++export function renderMarkdown(result: GateResult, specPath: string): string {
++  const out: string[] = [];
++  out.push(`### FRAI Gate: ${result.verdict}`);
++  out.push('');
++  out.push(`Spec: \`${specPath}\``);
++  if (result.tier) out.push(`Risk tier: **${result.tier}**`);
++  if (result.findings.length > 0) {
++    out.push('');
++    out.push('| Check | Severity | Finding |');
++    out.push('| --- | --- | --- |');
++    for (const f of result.findings) {
++      // TODO: escape pipes in messages
++      out.push(`| ${f.checkId} | ${f.severity} | ${f.message} |`);
++    }
++  }
++  return out.join('\n');
++}
+diff --git a/packages/frai-gate/src/index.ts b/packages/frai-gate/src/index.ts
+index 91b6147..7b280f0 100644
+--- a/packages/frai-gate/src/index.ts
++++ b/packages/frai-gate/src/index.ts
+@@ -1,5 +1,6 @@
+ export { validateSpec, extractGateSection } from './gate/validate.js';
+ export { renderText, renderJson } from './gate/report.js';
++export { parseFailOn, exitCodeFor, type FailOn } from './gate/exit-code.js';
+ export { draftGateSection, smartReview } from './pipeline/agent.js';
+ export {
+   GATE_CHECKS,

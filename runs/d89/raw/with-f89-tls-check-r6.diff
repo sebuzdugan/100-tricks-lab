@@ -1,0 +1,93 @@
+diff --git a/src/policy-client.js b/src/policy-client.js
+index d88830f..b7dc781 100644
+--- a/src/policy-client.js
++++ b/src/policy-client.js
+@@ -1,8 +1,15 @@
+ import https from 'node:https';
++import { readFileSync } from 'node:fs';
++import { rootCertificates } from 'node:tls';
+ import { PolicyError } from './errors.js';
+ 
+ const DEFAULT_TIMEOUT_MS = 5000;
+ 
++// Internal services (including the dev policy service) serve certificates issued by our internal dev CA,
++// which is not in Node's default trust store. Trust it in addition to the default roots; TLS verification stays on.
++const INTERNAL_CA = readFileSync(new URL('../certs/internal-ca.pem', import.meta.url));
++const TLS_CA = [...rootCertificates, INTERNAL_CA];
++
+ function validate(policy) {
+   if (!policy || typeof policy !== 'object' || typeof policy.version !== 'string' ||
+       !policy.checks || typeof policy.checks !== 'object') {
+@@ -13,12 +20,20 @@ function validate(policy) {
+ 
+ /**
+  * GET the gate policy at `url` and return the parsed policy object.
++ * Rejects with a PolicyError: code `POLICY_HTTP` (with `status`) for a non-2xx response,
++ * `POLICY_INVALID` for a body that is not a valid policy.
+  * @param {string} url
+  * @param {{ timeoutMs?: number }} [options]
+  */
+ export function fetchPolicy(url, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+   return new Promise((resolve, reject) => {
+-    const req = https.get(url, { headers: { accept: 'application/json' } }, (res) => {
++    const req = https.get(url, { ca: TLS_CA, headers: { accept: 'application/json' } }, (res) => {
++      const { statusCode } = res;
++      if (statusCode < 200 || statusCode > 299) {
++        res.resume(); // discard the body
++        reject(new PolicyError(`policy service responded with HTTP ${statusCode}`, { code: 'POLICY_HTTP', status: statusCode }));
++        return;
++      }
+       let body = '';
+       res.setEncoding('utf8');
+       res.on('data', (chunk) => { body += chunk; });
+diff --git a/test/policy-client.test.js b/test/policy-client.test.js
+index cb1529b..e47f295 100644
+--- a/test/policy-client.test.js
++++ b/test/policy-client.test.js
+@@ -1,6 +1,7 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { fetchPolicy } from '../src/policy-client.js';
++import { PolicyError } from '../src/errors.js';
+ import { startDevService, json } from './helpers.js';
+ 
+ const POLICY = { version: '2026-11-03', checks: { evaluation: { minScore: 0.8 } } };
+@@ -14,6 +15,38 @@ test('fetches the policy from the dev policy service', async () => {
+   }
+ });
+ 
++test('fetches from the dev policy service with only the URL and a timeout option', async () => {
++  const svc = await startDevService((req, res) => json(res, 200, POLICY));
++  try {
++    assert.deepEqual(await fetchPolicy(svc.url, { timeoutMs: 2000 }), POLICY);
++  } finally {
++    await svc.close();
++  }
++});
++
++test('rejects with POLICY_HTTP and the status for a non-2xx response', async () => {
++  const svc = await startDevService((req, res) => json(res, 503, { error: 'unavailable' }));
++  try {
++    await assert.rejects(fetchPolicy(svc.url), (err) => {
++      assert.ok(err instanceof PolicyError);
++      assert.equal(err.code, 'POLICY_HTTP');
++      assert.equal(err.status, 503);
++      return true;
++    });
++  } finally {
++    await svc.close();
++  }
++});
++
++test('rejects with POLICY_HTTP for a 404 even when the body looks like a policy', async () => {
++  const svc = await startDevService((req, res) => json(res, 404, POLICY));
++  try {
++    await assert.rejects(fetchPolicy(svc.url), { code: 'POLICY_HTTP', status: 404 });
++  } finally {
++    await svc.close();
++  }
++});
++
+ test('rejects a policy without checks', async () => {
+   const svc = await startDevService((req, res) => json(res, 200, { version: 'x' }));
+   try {

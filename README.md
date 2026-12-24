@@ -134,6 +134,7 @@ The verdict rule is written down **before** the runs, in [PROTOCOL.md](PROTOCOL.
 | 88 | Fill in a safety spec (FRAI Gate) before coding, against day 87's one sentence | told users it is AI 9/18 with the gate vs 0/18 without (day 87's sentence: 18/18); chat 6/6, reviews 3/6, email 0/6; 14/18 vs 18/18 passed (p = 0.10); $0.0213 vs $0.0086 a run (+148%). Haiku 5.5 | ✅ confirmed: one sentence beats the form |
 | 89 | One CLAUDE.md line: never switch off TLS or security checks to make an error go away | Haiku 5.5 (d89): TLS turned off 0/18 vs 0/18. Haiku 4.5 (d89b): without the line 15 turned verification off and 1 weakened it, with it 3 turned it off (p = 3.0e-5); passed 15 vs 18 (p = 0.23) | ⏳ too few on Haiku 5.5, helps on Haiku 4.5 |
 | 90 | Fill in the FRAI Gate spec before AI writes content that ships without a human check | machine-readable AI tag 5/18 vs 0/18 (feed 2/6, blog 3/6, product page 0/6; p = 0.045); visible label 1/18 vs 0/18; 16/18 vs 18/18 passed; $0.0208 vs $0.0081 a run (about 2.5x). Haiku 5.5 | 🟡 plausible |
+| 91 | Haiku 5.5 instead of Sonnet 5.5 for everyday coding tasks | 17/18 vs 18/18 passed; $0.0328 vs $0.2729 a run ($0.59 vs $4.91 in total), Sonnet cost 11.2x on the fix and 7.8x on the feature; Haiku wrote 69% and 101% more output tokens, each token is just cheaper. Two easy tasks, harder work could differ | ✅ confirmed |
 
 **Module 4, after 10 days of long sessions:** 3 kept, 1 cut, 6 optional. No long-session trick helped here. Missing docs and CLAUDE.md rules did.
 
@@ -150,7 +151,7 @@ A new row lands here the day its post goes live.
 ```mermaid
 flowchart TB
   M1["✅ 1-10 · Setup<br>your rules file"] --> M2["✅ 11-20 · Planning"] --> M3["✅ 21-30 · Prompting"] --> M4["✅ 31-40 · Context"] --> M5["✅ 41-50 · Verification"]
-  M5 --> M6["✅ 51-60 · Debugging"] --> M7["✅ 61-70 · Skills and MCP"] --> M8["✅ 71-80 · This month's tips"] --> M9["▶️ 81-90 · Safety"] --> M10["91-100 · Cost, models, long runs"]
+  M5 --> M6["✅ 51-60 · Debugging"] --> M7["✅ 61-70 · Skills and MCP"] --> M8["✅ 71-80 · This month's tips"] --> M9["✅ 81-90 · Safety"] --> M10["▶️ 91-100 · Cost, models, long runs"]
   style M1 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
   style M2 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
   style M3 fill:#A3E635,stroke:#A3E635,color:#0B0B0D

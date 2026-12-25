@@ -136,6 +136,7 @@ The verdict rule is written down **before** the runs, in [PROTOCOL.md](PROTOCOL.
 | 90 | Fill in the FRAI Gate spec before AI writes content that ships without a human check | machine-readable AI tag 5/18 vs 0/18 (feed 2/6, blog 3/6, product page 0/6; p = 0.045); visible label 1/18 vs 0/18; 16/18 vs 18/18 passed; $0.0208 vs $0.0081 a run (about 2.5x). Haiku 5.5 | 🟡 plausible |
 | 91 | Haiku 5.5 instead of Sonnet 5.5 for everyday coding tasks | 17/18 vs 18/18 passed; $0.0328 vs $0.2729 a run ($0.59 vs $4.91 in total), Sonnet cost 11.2x on the fix and 7.8x on the feature; Haiku wrote 69% and 101% more output tokens, each token is just cheaper. Two easy tasks, harder work could differ | ✅ confirmed |
 | 92 | Opus 5.5 plans, Haiku 5.5 writes the code, against Haiku doing both | 18/18 vs 18/18 passed; $0.4117 vs $0.0505 a run (11.7x on the fix, 6.9x on the feature), the plan was 93.6% of the bill; Opus plans named both bugs 9/9 vs 7/9, Haiku fixed the missed one while coding | ❌ busted on these tasks |
+| 93 | Run subagents on a cheaper model (`CLAUDE_CODE_SUBAGENT_MODEL`) | $0.3267 vs $0.3284 a run (-1.2% on the fix, -0.4% on the feature); no fix run used a subagent; on the feature only the verifier moved to Haiku, Explore stayed on Sonnet 9 of 9; 17/18 vs 18/18 passed. Sonnet 5.5 main | ⏳ too few to judge |
 
 **Module 4, after 10 days of long sessions:** 3 kept, 1 cut, 6 optional. No long-session trick helped here. Missing docs and CLAUDE.md rules did.
 

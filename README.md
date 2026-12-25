@@ -137,6 +137,7 @@ The verdict rule is written down **before** the runs, in [PROTOCOL.md](PROTOCOL.
 | 91 | Haiku 5.5 instead of Sonnet 5.5 for everyday coding tasks | 17/18 vs 18/18 passed; $0.0328 vs $0.2729 a run ($0.59 vs $4.91 in total), Sonnet cost 11.2x on the fix and 7.8x on the feature; Haiku wrote 69% and 101% more output tokens, each token is just cheaper. Two easy tasks, harder work could differ | ✅ confirmed |
 | 92 | Opus 5.5 plans, Haiku 5.5 writes the code, against Haiku doing both | 18/18 vs 18/18 passed; $0.4117 vs $0.0505 a run (11.7x on the fix, 6.9x on the feature), the plan was 93.6% of the bill; Opus plans named both bugs 9/9 vs 7/9, Haiku fixed the missed one while coding | ❌ busted on these tasks |
 | 93 | Run subagents on a cheaper model (`CLAUDE_CODE_SUBAGENT_MODEL`) | $0.3267 vs $0.3284 a run (-1.2% on the fix, -0.4% on the feature); no fix run used a subagent; on the feature only the verifier moved to Haiku, Explore stayed on Sonnet 9 of 9; 17/18 vs 18/18 passed. Sonnet 5.5 main | ⏳ too few to judge |
+| 94 | `--effort low` on Haiku 5.5 | 18/18 vs 17/18 passed; feature $0.0436 vs $0.0597 a run (-27%), quick fix -7%; 0 of 36 runs skipped the test suite; re-tested after the last edit 2/9 vs 6/9 on the feature | 🟡 plausible |
 
 **Module 4, after 10 days of long sessions:** 3 kept, 1 cut, 6 optional. No long-session trick helped here. Missing docs and CLAUDE.md rules did.
 

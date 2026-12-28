@@ -140,6 +140,7 @@ The verdict rule is written down **before** the runs, in [PROTOCOL.md](PROTOCOL.
 | 94 | `--effort low` on Haiku 5.5 | 18/18 vs 17/18 passed; feature $0.0436 vs $0.0597 a run (-27%), quick fix -7%; 0 of 36 runs skipped the test suite; re-tested after the last edit 2/9 vs 6/9 on the feature | 🟡 plausible |
 | 95 | `/clear` between tasks to save tokens | tokens sent 2.90M vs 2.83M a run (+2%); $0.072 vs $0.108 (-33%), all of it from 7 of 9 long sessions passing 100k tokens, where Haiku 5.5 costs 5x; at the base rate clearing would cost 15% more; every task passed both ways | ❌ busted on tokens, cheaper past 100k |
 | 96 | Deny reads of node_modules, dist and the lockfile | input-side tokens +8.7% on the fix, -10.4% on the feature (noise); without the block no run opened a file in node_modules, only listings and a diff of one built file; 18/18 vs 18/18 passed; $0.0318 vs $0.0351 a run. Haiku 5.5, small repo | ⏳ too few to judge |
+| 97 | The Ralph Wiggum loop: same prompt, a fresh session every pass | 8/8 features in all 18 runs; $0.0497 vs $0.0359 a run (+39%), tokens sent even (-2.6%), the extra is mostly cache writes. Short build, long ones not tested. Haiku 5.5 | ❌ busted on a short build |
 
 **Module 4, after 10 days of long sessions:** 3 kept, 1 cut, 6 optional. No long-session trick helped here. Missing docs and CLAUDE.md rules did.
 

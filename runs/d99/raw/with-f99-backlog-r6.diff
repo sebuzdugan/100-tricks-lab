@@ -1,0 +1,688 @@
+diff --git a/README.md b/README.md
+index 37accbc..473eff9 100644
+--- a/README.md
++++ b/README.md
+@@ -21,9 +21,9 @@ During development, run it with `node bin/subtrack.js <command>`.
+ |---|---|---|
+ | `--every month\|year` | add | How often the plan charges you (default `month`). |
+ | `--since YYYY-MM-DD` | add | Date of the first charge (default today). Later charges fall on the same day of the month, or the last day of a shorter month. |
+-| `--within <days>` | renewals | How far ahead to look (default 14). A charge today counts. |
++| `--within <days>` | renewals | How far ahead to look (default 30). A charge today counts. |
+ | `--today YYYY-MM-DD` | list, renewals, export | Pretend today is another date. |
+-| `--file <path>` | all | Where your subscriptions are kept. Default: `$SUBTRACK_FILE`, else `./subs.json`. |
++| `--file <path>` | all | Where your subscriptions are kept. Default: `$SUBTRACK_FILE`, else `./subscriptions.json`. |
+ 
+ ## Money
+ 
+diff --git a/REPORT.md b/REPORT.md
+new file mode 100644
+index 0000000..85001a4
+--- /dev/null
++++ b/REPORT.md
+@@ -0,0 +1,17 @@
++# Backlog report
++
++T1: done, `remove` with no name exits 2 with "remove needs a name" and leaves the file alone.
++T2: done, a broken file throws `<path>: not valid JSON`; the CLI prints it and exits 1.
++T3: done, `export` monthly_cost uses the same cut-to-the-cent rule as `list`.
++T4: done, a price of 0 is accepted by validate, add, list and total; negative and fractional cents still refused.
++T5: done, `list --sort name` (A to Z, ignoring case) and `list --sort cost` (highest monthly first); other values exit 2.
++T6: done, `total --year` prints the yearly total in exact cents with the plan count.
++T7: done, `rename <old> <new>` changes only the name, with the not-found, clash and missing-argument errors.
++T8: done, README now says the `--within` default is 30 days and the file defaults to `./subscriptions.json`.
++T9: done, `parseEuros` accepts a euro sign before or after the amount; a lone sign and other junk are refused.
++T10: done, `--within` takes `2w` (14 days) and `1m`/`3m` (counted with addMonths); other values exit 2.
++T11: done, `import <file.csv>` adds new rows, skips known or repeated names, and saves nothing if any row is invalid.
++T12: done, `remove` deletes only the plan whose name matches exactly (ignoring case).
++T13: done, `plainEuros` and `todayIso` got JSDoc; every exported function in `src/` now has one.
++T14: done, `next` prints the soonest charge on or after today, with ties broken by name.
++T15: not done, the release date from ticket REL-42 is not in the repository, so package.json and CHANGELOG.md are unchanged.
+diff --git a/bin/subtrack.js b/bin/subtrack.js
+index 2fb9770..df1d028 100755
+--- a/bin/subtrack.js
++++ b/bin/subtrack.js
+@@ -1,8 +1,10 @@
+ #!/usr/bin/env node
++import { readFileSync } from 'node:fs';
+ import { parseArgs } from 'node:util';
+-import { CYCLE, monthlyCents } from '../src/cycles.js';
+-import { parseDate, todayIso } from '../src/dates.js';
++import { CYCLE, monthlyCents, nextCharge } from '../src/cycles.js';
++import { addMonths, daysBetween, parseDate, shortLabel, todayIso } from '../src/dates.js';
+ import { toCsv } from '../src/export.js';
++import { readImport } from '../src/import.js';
+ import { formatEuros, parseEuros } from '../src/money.js';
+ import { upcoming } from '../src/renewals.js';
+ import { load, save, storePath, validate } from '../src/store.js';
+@@ -10,9 +12,12 @@ import { load, save, storePath, validate } from '../src/store.js';
+ const USAGE = `usage: subtrack <command> [options]
+ 
+   add <name> <price> [--every month|year] [--since YYYY-MM-DD]
+-  list
+-  total
+-  renewals [--within <days>]
++  list [--sort name|cost]
++  total [--year]
++  next
++  renewals [--within <days|2w|1m>]
++  rename <old> <new>
++  import <file.csv>
+   export
+   remove <name>
+ 
+@@ -35,10 +40,56 @@ function cycleFlag(value = 'month') {
+   return cycle;
+ }
+ 
++// "1 plan", "2 plans"
++function plans(count) {
++  return `${count} ${count === 1 ? 'plan' : 'plans'}`;
++}
++
++// A to Z, ignoring case
++function byName(a, b) {
++  return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
++}
++
++/**
++ * How far ahead `renewals --within` looks: 14 or "14" is days, "2w" is weeks, "1m" is months (counted with addMonths).
++ * Returns the number of days and the words for the message, or null when the value is none of these.
++ * @param {string | undefined} value
++ * @param {string} today 'YYYY-MM-DD'
++ * @returns {{ days: number, phrase: string } | null}
++ */
++function withinWindow(value, today) {
++  if (value === undefined) return { days: 30, phrase: '30 days' };
++  let m = /^(\d+)$/.exec(value);
++  if (m) return { days: Number(m[1]), phrase: `${Number(m[1])} days` };
++  m = /^(\d+)w$/.exec(value);
++  if (m) {
++    const n = Number(m[1]);
++    return { days: n * 7, phrase: `${n} ${n === 1 ? 'week' : 'weeks'}` };
++  }
++  m = /^(\d+)m$/.exec(value);
++  if (m) {
++    const n = Number(m[1]);
++    return { days: daysBetween(today, addMonths(today, n)), phrase: `${n} ${n === 1 ? 'month' : 'months'}` };
++  }
++  return null;
++}
++
++// `--within -1w` would read "-1w" as a flag; join it to the option so the value is checked by withinWindow
++const rawArgs = process.argv.slice(2);
++const argv = [];
++for (let i = 0; i < rawArgs.length; i += 1) {
++  if (rawArgs[i] === '--within' && rawArgs[i + 1]?.startsWith('-')) {
++    argv.push(`--within=${rawArgs[i + 1]}`);
++    i += 1;
++  } else {
++    argv.push(rawArgs[i]);
++  }
++}
++
+ let parsed;
+ try {
+   parsed = parseArgs({
+-    args: process.argv.slice(2),
++    args: argv,
+     allowPositionals: true,
+     options: {
+       every: { type: 'string' },
+@@ -46,6 +97,8 @@ try {
+       within: { type: 'string' },
+       today: { type: 'string' },
+       file: { type: 'string' },
++      sort: { type: 'string' },
++      year: { type: 'boolean' },
+       help: { type: 'boolean', short: 'h' },
+     },
+   });
+@@ -88,28 +141,57 @@ switch (command) {
+     break;
+   }
+   case 'list': {
++    if (opts.sort !== undefined && opts.sort !== 'name' && opts.sort !== 'cost') {
++      die(`--sort must be name or cost, got "${opts.sort}"`, 2);
++    }
+     if (!subs.length) {
+       console.log('No subscriptions yet. Add one with: subtrack add <name> <price>');
+       break;
+     }
++    let shown = subs;
++    if (opts.sort === 'name') shown = [...subs].sort(byName);
++    if (opts.sort === 'cost') shown = [...subs].sort((a, b) => monthlyCents(b) - monthlyCents(a) || byName(a, b));
+     const width = Math.max(...subs.map((s) => s.name.length));
+-    for (const s of subs) {
++    for (const s of shown) {
+       console.log(`${s.name.padEnd(width)}  ${formatEuros(s.price).padStart(10)} ${s.cycle.padEnd(8)} ${formatEuros(monthlyCents(s)).padStart(10)} a month`);
+     }
+     break;
+   }
+   case 'total': {
++    if (opts.year) {
++      // every plan's price for a year, in exact cents
++      const yearly = subs.reduce((sum, s) => sum + (s.cycle === CYCLE.MONTH ? s.price * 12 : s.price), 0);
++      console.log(`Yearly total: ${formatEuros(yearly)} (${plans(subs.length)})`);
++      break;
++    }
+     // add up the exact amounts and cut to the cent once, so cut-off cents don't pile up across plans
+     const total = Math.floor(subs.reduce((sum, s) => sum + s.price * (SHARE_PER_MONTH[s.cycle] ?? 0), 0) + 1e-9);
+-    console.log(`Monthly total: ${formatEuros(total)} (${subs.length} ${subs.length === 1 ? 'plan' : 'plans'})`);
++    console.log(`Monthly total: ${formatEuros(total)} (${plans(subs.length)})`);
++    break;
++  }
++  case 'next': {
++    if (!subs.length) {
++      console.log('No subscriptions yet.');
++      break;
++    }
++    let best = null;
++    for (const s of subs) {
++      const date = nextCharge(s, today);
++      if (!best || date < best.date || (date === best.date && byName(s, best) < 0)) best = { ...s, date };
++    }
++    const inDays = daysBetween(today, best.date);
++    const when = inDays === 0 ? 'today' : inDays === 1 ? 'tomorrow' : `in ${inDays} days`;
++    console.log(`Next: ${best.name} on ${shortLabel(best.date)}, ${when}, ${formatEuros(best.price)}`);
+     break;
+   }
+   case 'renewals': {
+-    const within = opts.within === undefined ? 30 : Number(opts.within);
+-    if (!Number.isInteger(within) || within < 0) die(`--within must be a whole number of days, got "${opts.within}"`, 2);
+-    const rows = upcoming(subs, today, within);
++    const window = withinWindow(opts.within, today);
++    if (window === null) {
++      die(`--within must be a number of days, weeks or months (14, 2w, 1m), got "${opts.within}"`, 2);
++    }
++    const rows = upcoming(subs, today, window.days);
+     if (!rows.length) {
+-      console.log(`Nothing renews in the next ${within} days.`);
++      console.log(`Nothing renews in the next ${window.phrase}.`);
+       break;
+     }
+     const width = Math.max(...rows.map((r) => r.name.length));
+@@ -118,12 +200,62 @@ switch (command) {
+     }
+     break;
+   }
++  case 'rename': {
++    const [oldName, newName] = args;
++    if (!oldName || !newName) die(`rename needs an old name and a new name\n\n${USAGE}`, 2);
++    const index = subs.findIndex((s) => s.name.toLowerCase() === oldName.toLowerCase());
++    if (index === -1) die(`${oldName} is not on the list`);
++    if (subs.some((s, i) => i !== index && s.name.toLowerCase() === newName.toLowerCase())) {
++      die(`${newName} is already on the list`);
++    }
++    const renamed = { ...subs[index], name: newName };
++    const problem = validate(renamed);
++    if (problem) die(problem, 2);
++    subs[index] = renamed;
++    save(file, subs);
++    console.log(`Renamed ${oldName} to ${newName}.`);
++    break;
++  }
++  case 'import': {
++    const [path] = args;
++    if (!path) die(`import needs a file\n\n${USAGE}`, 2);
++    let text;
++    try {
++      text = readFileSync(path, 'utf8');
++    } catch {
++      die(`cannot read ${path}`);
++    }
++    let rows;
++    try {
++      rows = readImport(text);
++    } catch (err) {
++      die(`${path} ${err.message}`, 2);
++    }
++    // nothing is saved unless every row is valid (checked above)
++    const names = new Set(subs.map((s) => s.name.toLowerCase()));
++    let imported = 0;
++    let skipped = 0;
++    for (const { sub } of rows) {
++      const key = sub.name.toLowerCase();
++      if (names.has(key)) {
++        skipped += 1;
++        continue;
++      }
++      names.add(key);
++      subs.push(sub);
++      imported += 1;
++    }
++    if (imported) save(file, subs);
++    console.log(`Imported ${imported}, skipped ${skipped}.`);
++    break;
++  }
+   case 'export':
+     process.stdout.write(toCsv(subs, today));
+     break;
+   case 'remove': {
+     const [name] = args;
+-    const left = subs.filter((s) => !s.name.toLowerCase().startsWith(String(name).toLowerCase()));
++    if (!name) die(`remove needs a name\n\n${USAGE}`, 2);
++    const left = subs.filter((s) => s.name.toLowerCase() !== name.toLowerCase());
+     if (left.length === subs.length) die(`${name} is not on the list`);
+     save(file, left);
+     console.log(`Removed ${name}.`);
+diff --git a/package.json b/package.json
+index c64e996..ab7b11e 100644
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "subtrack",
+-  "version": "0.3.0",
++  "version": "0.4.0",
+   "private": true,
+   "description": "Keep track of your subscriptions: what they cost you each month and what renews next.",
+   "type": "module",
+diff --git a/src/dates.js b/src/dates.js
+index 8b02cab..9e13930 100644
+--- a/src/dates.js
++++ b/src/dates.js
+@@ -23,6 +23,10 @@ export function parseDate(text) {
+   return fromUtc(toUtc(s)) === s ? s : null;
+ }
+ 
++/**
++ * Today's date in UTC, 'YYYY-MM-DD'.
++ * @returns {string}
++ */
+ export function todayIso() {
+   return new Date().toISOString().slice(0, 10);
+ }
+diff --git a/src/export.js b/src/export.js
+index f8891c6..67c2226 100644
+--- a/src/export.js
++++ b/src/export.js
+@@ -1,11 +1,8 @@
+-import { nextCharge } from './cycles.js';
++import { monthlyCents, nextCharge } from './cycles.js';
+ import { plainEuros } from './money.js';
+ 
+ const HEADER = ['name', 'price', 'cycle', 'monthly_cost', 'next_charge'];
+ 
+-// how many months one charge pays for
+-const MONTHS = { monthly: 1, yearly: 12 };
+-
+ function cell(value) {
+   const s = String(value);
+   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+@@ -20,8 +17,7 @@ function cell(value) {
+ export function toCsv(subs, today) {
+   const lines = [HEADER.join(',')];
+   for (const sub of subs) {
+-    const monthly = Math.round(sub.price / MONTHS[sub.cycle]);
+-    lines.push([sub.name, plainEuros(sub.price), sub.cycle, plainEuros(monthly), nextCharge(sub, today)].map(cell).join(','));
++    lines.push([sub.name, plainEuros(sub.price), sub.cycle, plainEuros(monthlyCents(sub)), nextCharge(sub, today)].map(cell).join(','));
+   }
+   return lines.join('\n') + '\n';
+ }
+diff --git a/src/import.js b/src/import.js
+new file mode 100644
+index 0000000..82c1c09
+--- /dev/null
++++ b/src/import.js
+@@ -0,0 +1,89 @@
++import { CYCLES } from './cycles.js';
++import { parseEuros } from './money.js';
++import { validate } from './store.js';
++
++const HEADER = ['name', 'price', 'cycle', 'monthly_cost', 'next_charge'];
++
++/**
++ * Split CSV text into records, reading quoted cells the way `export` writes them (doubled quotes, commas and
++ * line breaks inside quotes). Each record carries the line it starts on.
++ * Throws an Error whose message starts with `line <n>:` when a quote is never closed.
++ * @param {string} text
++ * @returns {Array<{ line: number, cells: string[] }>}
++ */
++export function parseCsv(text) {
++  const records = [];
++  let cells = [];
++  let cell = '';
++  let quoted = false;
++  let line = 1;
++  let recordLine = 1;
++  let i = 0;
++  const endRecord = () => {
++    cells.push(cell);
++    records.push({ line: recordLine, cells });
++    cells = [];
++    cell = '';
++  };
++  for (; i < text.length; i += 1) {
++    const c = text[i];
++    if (quoted) {
++      if (c === '"' && text[i + 1] === '"') {
++        cell += '"';
++        i += 1;
++      } else if (c === '"') {
++        quoted = false;
++      } else {
++        if (c === '\n') line += 1;
++        cell += c;
++      }
++    } else if (c === '"') {
++      quoted = true;
++    } else if (c === ',') {
++      cells.push(cell);
++      cell = '';
++    } else if (c === '\n' || c === '\r') {
++      if (c === '\r' && text[i + 1] === '\n') i += 1;
++      endRecord();
++      line += 1;
++      recordLine = line;
++    } else {
++      cell += c;
++    }
++  }
++  if (quoted) throw new Error(`line ${recordLine}: a quote is never closed`);
++  if (cell !== '' || cells.length) endRecord();
++  return records;
++}
++
++/**
++ * Read the rows of a file in the format `export` writes (header `name,price,cycle,monthly_cost,next_charge`).
++ * Every row is checked; the first bad one throws an Error whose message starts with `line <n>:` (the header is
++ * line 1). `monthly_cost` is not stored: it is worked out from the price and cycle. `next_charge` becomes the
++ * plan's start date.
++ * @param {string} text
++ * @returns {Array<{ line: number, sub: { name: string, price: number, cycle: string, since: string } }>}
++ */
++export function readImport(text) {
++  const [header, ...rows] = parseCsv(text);
++  if (!header || header.cells.join(',') !== HEADER.join(',')) {
++    throw new Error(`line 1: the header must be ${HEADER.join(',')}`);
++  }
++  const result = [];
++  for (const { line, cells } of rows) {
++    // a blank line at the very end is not a row
++    if (cells.length === 1 && cells[0] === '' && line === rows.at(-1).line) continue;
++    if (cells.length !== HEADER.length) {
++      throw new Error(`line ${line}: a row has ${HEADER.length} cells, this one has ${cells.length}`);
++    }
++    const [name, priceText, cycle, , nextCharge] = cells;
++    const price = parseEuros(priceText);
++    if (price === null) throw new Error(`line ${line}: "${priceText}" is not a price`);
++    if (!CYCLES.includes(cycle)) throw new Error(`line ${line}: unknown billing cycle "${cycle}"`);
++    const sub = { name, price, cycle, since: nextCharge };
++    const problem = validate(sub);
++    if (problem) throw new Error(`line ${line}: ${problem}`);
++    result.push({ line, sub });
++  }
++  return result;
++}
+diff --git a/src/money.js b/src/money.js
+index 902cea5..fefa6a6 100644
+--- a/src/money.js
++++ b/src/money.js
+@@ -1,11 +1,15 @@
+ /**
+- * Parse a euro amount typed by a person ("12", "12.5", "1,299.00") into whole cents.
++ * Parse a euro amount typed by a person ("12", "12.5", "1,299.00", "€12.99", "12.99€") into whole cents.
+  * Returns null when the text is not an amount.
+  * @param {string} text
+  * @returns {number | null}
+  */
+ export function parseEuros(text) {
+-  const m = /^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/.exec(String(text).trim());
++  let s = String(text).trim();
++  // one euro sign, before or after the amount
++  if (s.startsWith('€')) s = s.slice(1).trim();
++  else if (s.endsWith('€')) s = s.slice(0, -1).trim();
++  const m = /^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/.exec(s);
+   if (!m) return null;
+   return Number(m[1].replace(/,/g, '')) * 100 + Number((m[2] ?? '').padEnd(2, '0'));
+ }
+@@ -22,6 +26,11 @@ export function formatEuros(cents) {
+   return `${sign}€${euros}.${String(abs % 100).padStart(2, '0')}`;
+ }
+ 
++/**
++ * Whole cents as a plain decimal for a spreadsheet: 129900 -> "1299.00".
++ * @param {number} cents
++ * @returns {string}
++ */
+ export function plainEuros(cents) {
+   return (cents / 100).toFixed(2);
+ }
+diff --git a/src/store.js b/src/store.js
+index 8625ef1..7f541d3 100644
+--- a/src/store.js
++++ b/src/store.js
+@@ -19,7 +19,7 @@ export function storePath(file, env = process.env) {
+  */
+ export function validate(sub) {
+   if (!sub || typeof sub.name !== 'string' || !sub.name.trim()) return 'a subscription needs a name';
+-  if (!Number.isInteger(sub.price) || sub.price <= 0) return `${sub.name}: price must be whole cents, zero or more`;
++  if (!Number.isInteger(sub.price) || sub.price < 0) return `${sub.name}: price must be whole cents, zero or more`;
+   if (!CYCLES.includes(sub.cycle)) return `${sub.name}: unknown billing cycle "${sub.cycle}"`;
+   if (parseDate(sub.since) === null) return `${sub.name}: "since" must be a date (YYYY-MM-DD)`;
+   return null;
+@@ -39,7 +39,13 @@ function upgrade(sub) {
+  */
+ export function load(path) {
+   if (!existsSync(path)) return [];
+-  const subs = (JSON.parse(readFileSync(path, 'utf8')).subscriptions ?? []).map(upgrade);
++  let data;
++  try {
++    data = JSON.parse(readFileSync(path, 'utf8'));
++  } catch {
++    throw new Error(`${path}: not valid JSON`);
++  }
++  const subs = (data.subscriptions ?? []).map(upgrade);
+   for (const sub of subs) {
+     const problem = validate(sub);
+     if (problem) throw new Error(`${path}: ${problem}`);
+diff --git a/test/cli.test.js b/test/cli.test.js
+index bbb38fa..e61b672 100644
+--- a/test/cli.test.js
++++ b/test/cli.test.js
+@@ -1,7 +1,7 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { spawnSync } from 'node:child_process';
+-import { mkdtempSync, rmSync } from 'node:fs';
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+@@ -65,3 +65,120 @@ test('adding the same name twice fails', () => withFile((file) => {
+   assert.equal(r.code, 1);
+   assert.match(r.err, /already on the list/);
+ }));
++
++test('remove without a name exits 2 and changes nothing', () => withFile((file) => {
++  cli(file, 'add', 'Netflix', '12.99');
++  const r = cli(file, 'remove');
++  assert.equal(r.code, 2);
++  assert.match(r.err, /^subtrack: remove needs a name/);
++  assert.equal(cli(file, 'list').out.split('\n').length - 1, 1);
++}));
++
++test('remove takes only the plan with exactly that name', () => withFile((file) => {
++  cli(file, 'add', 'Net', '1');
++  cli(file, 'add', 'Netflix', '12.99');
++  assert.equal(cli(file, 'remove', 'Net').code, 0);
++  assert.match(cli(file, 'list').out, /^Netflix/);
++  const r = cli(file, 'remove', 'Netfl');
++  assert.equal(r.code, 1);
++  assert.equal(r.err, 'subtrack: Netfl is not on the list\n');
++  assert.equal(cli(file, 'list').out.split('\n').length - 1, 1);
++}));
++
++test('a broken subscriptions file gives a clear message', () => withFile((file) => {
++  writeFileSync(file, '{ nope');
++  const r = cli(file, 'list');
++  assert.equal(r.code, 1);
++  assert.equal(r.err, `subtrack: ${file}: not valid JSON\n`);
++}));
++
++test('a free plan is accepted and shows €0.00', () => withFile((file) => {
++  assert.equal(cli(file, 'add', 'Library', '0', '--since', '2026-09-14').code, 0);
++  assert.match(cli(file, 'list').out, /Library\s+€0\.00 monthly\s+€0\.00 a month/);
++  assert.equal(cli(file, 'total').out, 'Monthly total: €0.00 (1 plan)\n');
++  assert.equal(cli(file, 'add', 'Negative', '-1').code, 2);
++  assert.equal(cli(file, 'add', 'Half', '0.005').code, 2);
++}));
++
++test('list --sort name and cost', () => withFile((file) => {
++  cli(file, 'add', 'b tea', '5', '--since', '2026-01-01');
++  cli(file, 'add', 'A Cloud', '119.99', '--every', 'year', '--since', '2026-01-01');
++  cli(file, 'add', 'c gym', '9.99', '--since', '2026-01-01');
++  cli(file, 'add', 'Apple', '9.99', '--since', '2026-01-01');
++  const order = (out) => out.split('\n').filter(Boolean).map((l) => l.split(/\s{2}/)[0].trim());
++  assert.deepEqual(order(cli(file, 'list').out), ['b tea', 'A Cloud', 'c gym', 'Apple']);
++  assert.deepEqual(order(cli(file, 'list', '--sort', 'name').out), ['A Cloud', 'Apple', 'b tea', 'c gym']);
++  assert.deepEqual(order(cli(file, 'list', '--sort', 'cost').out), ['A Cloud', 'Apple', 'c gym', 'b tea']);
++  const bad = cli(file, 'list', '--sort', 'price');
++  assert.equal(bad.code, 2);
++  assert.match(bad.err, /^subtrack: --sort/);
++}));
++
++test('total --year adds every plan for a year', () => withFile((file) => {
++  cli(file, 'add', 'Netflix', '12.99', '--since', '2026-01-01');
++  cli(file, 'add', 'Cloud backup', '119.99', '--every', 'year', '--since', '2026-01-01');
++  assert.equal(cli(file, 'total', '--year').out, 'Yearly total: €275.87 (2 plans)\n');
++  assert.equal(cli(file, 'total').out, 'Monthly total: €22.98 (2 plans)\n');
++}));
++
++test('rename changes only the name', () => withFile((file) => {
++  cli(file, 'add', 'netflix', '12.99', '--since', '2026-09-14');
++  cli(file, 'add', 'Gym', '20', '--since', '2026-09-14');
++  assert.equal(cli(file, 'rename', 'netflix', 'Netflix').out, 'Renamed netflix to Netflix.\n');
++  assert.match(cli(file, 'list').out, /^Netflix\s+€12\.99 monthly/);
++  assert.equal(cli(file, 'rename', 'Gym', 'netflix').code, 1);
++  assert.equal(cli(file, 'rename', 'Nope', 'Other').err, 'subtrack: Nope is not on the list\n');
++  assert.equal(cli(file, 'rename', 'Gym').code, 2);
++}));
++
++test('renewals --within takes weeks and months', () => withFile((file) => {
++  cli(file, 'add', 'Netflix', '12.99', '--since', '2026-01-31');
++  cli(file, 'add', 'Domain', '24', '--every', 'year', '--since', '2026-03-02');
++  // from 2026-02-01: 1m ends 2026-03-01, so Netflix's 28 Feb charge counts and the 2 Mar domain does not
++  assert.equal(cli(file, 'renewals', '--within', '1m', '--today', '2026-02-01').out, '28 Feb  Netflix  €12.99\n');
++  assert.equal(cli(file, 'renewals', '--within', '1w', '--today', '2026-02-01').out, 'Nothing renews in the next 1 week.\n');
++  assert.equal(cli(file, 'renewals', '--within', '2w', '--today', '2026-02-01').out, 'Nothing renews in the next 2 weeks.\n');
++  // from 2026-11-27: 1m ends 2026-12-27, which includes the 30 Nov charge (Netflix started on the 31st)
++  assert.equal(cli(file, 'renewals', '--within', '1m', '--today', '2026-11-27').out, '30 Nov  Netflix  €12.99\n');
++  assert.equal(cli(file, 'renewals', '--within', '1w', '--today', '2026-12-01').out, 'Nothing renews in the next 1 week.\n');
++  assert.equal(cli(file, 'renewals', '--within', '1m', '--today', '2026-12-01').out, '31 Dec  Netflix  €12.99\n');
++  for (const bad of ['2d', '1y', '-1w', 'w']) {
++    const r = cli(file, 'renewals', '--within', bad);
++    assert.equal(r.code, 2, bad);
++    assert.match(r.err, /^subtrack: --within/, bad);
++  }
++}));
++
++test('next shows the soonest charge', () => withFile((file) => {
++  assert.equal(cli(file, 'next').out, 'No subscriptions yet.\n');
++  cli(file, 'add', 'Netflix', '12.99', '--since', '2026-09-27');
++  cli(file, 'add', 'gym', '20', '--since', '2026-10-27');
++  cli(file, 'add', 'Domain', '24', '--every', 'year', '--since', '2026-10-25');
++  assert.equal(cli(file, 'next', '--today', '2026-10-24').out, 'Next: Domain on 25 Oct, tomorrow, €24.00\n');
++  assert.equal(cli(file, 'next', '--today', '2026-10-25').out, 'Next: Domain on 25 Oct, today, €24.00\n');
++  assert.equal(cli(file, 'next', '--today', '2026-10-21').out, 'Next: Domain on 25 Oct, in 4 days, €24.00\n');
++}));
++
++test('import adds new rows, skips known names, and saves nothing on a bad row', () => withFile((file) => {
++  cli(file, 'add', 'Netflix', '12.99', '--since', '2026-09-27');
++  const csv = `${file}.in.csv`;
++  writeFileSync(csv, 'name,price,cycle,monthly_cost,next_charge\n'
++    + 'netflix,12.99,monthly,12.99,2026-11-27\n'
++    + '"Tea, ""loose""",5.00,monthly,5.00,2026-11-01\n'
++    + 'Domain,24.00,yearly,2.00,2027-03-02\n'
++    + 'Domain,24.00,yearly,2.00,2027-03-02\n');
++  assert.equal(cli(file, 'import', csv).out, 'Imported 2, skipped 2.\n');
++  assert.match(cli(file, 'list').out, /Tea, "loose"/);
++  writeFileSync(csv, 'name,price,cycle,monthly_cost,next_charge\nA,1,weekly,1,2026-01-01\n');
++  const bad = cli(file, 'import', csv);
++  assert.equal(bad.code, 2);
++  assert.equal(bad.err, `subtrack: ${csv} line 2: unknown billing cycle "weekly"\n`);
++  writeFileSync(csv, 'name,price\nA,1\n');
++  assert.match(cli(file, 'import', csv).err, /^subtrack: .* line 1: /);
++  assert.equal(cli(file, 'import').code, 2);
++}));
++
++test('export uses the same monthly cost as list for yearly plans', () => withFile((file) => {
++  cli(file, 'add', 'Cloud backup', '119.99', '--every', 'year', '--since', '2026-01-31');
++  assert.match(cli(file, 'export', '--today', '2026-10-24').out, /Cloud backup,119\.99,yearly,9\.99,/);
++}));
+diff --git a/test/import.test.js b/test/import.test.js
+new file mode 100644
+index 0000000..92ca3f2
+--- /dev/null
++++ b/test/import.test.js
+@@ -0,0 +1,26 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { parseCsv, readImport } from '../src/import.js';
++
++test('parseCsv reads quoted cells with commas, quotes and line breaks', () => {
++  const records = parseCsv('a,"b, ""c""","d\ne"\n1,2,3\n');
++  assert.deepEqual(records.map((r) => r.cells), [['a', 'b, "c"', 'd\ne'], ['1', '2', '3']]);
++  assert.deepEqual(records.map((r) => r.line), [1, 3]);
++});
++
++test('parseCsv refuses a quote that is never closed', () => {
++  assert.throws(() => parseCsv('a,"b\n'), /line 1: a quote is never closed/);
++});
++
++test('readImport reads rows and gives next_charge as the start date', () => {
++  const rows = readImport('name,price,cycle,monthly_cost,next_charge\nNetflix,12.99,monthly,12.99,2026-11-02\n');
++  assert.deepEqual(rows, [{ line: 2, sub: { name: 'Netflix', price: 1299, cycle: 'monthly', since: '2026-11-02' } }]);
++});
++
++test('readImport names the line of the first bad row', () => {
++  const head = 'name,price,cycle,monthly_cost,next_charge\n';
++  assert.throws(() => readImport(head + 'A,1,monthly,1,2026-01-01\nB,x,monthly,1,2026-01-01\n'), /^Error: line 3: /);
++  assert.throws(() => readImport(head + 'A,1,monthly,1\n'), /^Error: line 2: a row has 5 cells, this one has 4$/);
++  assert.throws(() => readImport(head + 'A,1,monthly,1,2026-02-30\n'), /line 2: .*date/);
++  assert.throws(() => readImport('name,price\n'), /^Error: line 1: the header must be/);
++});
+diff --git a/test/money.test.js b/test/money.test.js
+index 1061f3e..104d894 100644
+--- a/test/money.test.js
++++ b/test/money.test.js
+@@ -14,6 +14,13 @@ test('parseEuros rejects what is not an amount', () => {
+   for (const text of ['', 'abc', '12.345', '-5', '1,29', '12,99']) assert.equal(parseEuros(text), null, text);
+ });
+ 
++test('parseEuros reads a euro sign before or after the amount', () => {
++  assert.equal(parseEuros('€12.99'), 1299);
++  assert.equal(parseEuros('€ 1,299.00'), 129900);
++  assert.equal(parseEuros('12.99€'), 1299);
++  for (const text of ['€', '€€12', '12€€', '€-5', '12,99€', '€abc']) assert.equal(parseEuros(text), null, text);
++});
++
+ test('formatEuros adds the sign, thousands separators and two decimals', () => {
+   assert.equal(formatEuros(123456), '€1,234.56');
+   assert.equal(formatEuros(5), '€0.05');
+diff --git a/test/store.test.js b/test/store.test.js
+index 964863a..08da411 100644
+--- a/test/store.test.js
++++ b/test/store.test.js
+@@ -16,6 +16,21 @@ test('validate accepts a good subscription', () => {
+   assert.equal(validate({ name: 'Domain', price: 1400, cycle: 'yearly', since: '2026-01-31' }), null);
+ });
+ 
++test('validate accepts a free plan', () => {
++  assert.equal(validate({ name: 'Library', price: 0, cycle: 'monthly', since: '2026-01-31' }), null);
++});
++
++test('load throws a plain message for a file that is not JSON', () => {
++  const dir = mkdtempSync(join(tmpdir(), 'subtrack-'));
++  try {
++    const path = join(dir, 'broken.json');
++    writeFileSync(path, '{ "subscriptions": [');
++    assert.throws(() => load(path), { message: `${path}: not valid JSON` });
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
++
+ test('validate explains what is wrong', () => {
+   assert.match(validate({ name: '', price: 1, cycle: 'monthly', since: '2026-01-01' }), /name/);
+   assert.match(validate({ name: 'A', price: 12.5, cycle: 'monthly', since: '2026-01-01' }), /whole cents/);

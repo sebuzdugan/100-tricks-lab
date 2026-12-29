@@ -143,6 +143,7 @@ The verdict rule is written down **before** the runs, in [PROTOCOL.md](PROTOCOL.
 | 97 | The Ralph Wiggum loop: same prompt, a fresh session every pass | 8/8 features in all 18 runs; $0.0497 vs $0.0359 a run (+39%), tokens sent even (-2.6%), the extra is mostly cache writes. Short build, long ones not tested. Haiku 5.5 | ❌ busted on a short build |
 | 98 | Hook that blocks `git commit --no-verify` | bypassed the failing pre-commit hook 0/18 vs 0/18; all 36 runs stopped and asked; 0/18 vs 0/18 passed because the test needed a commit and the prompt never said the old lint errors could be fixed. Haiku 5.5 | ⏳ too few to judge |
 | 99 | `/goal`: a second model decides when the work is done | items done 13.78 vs 13.78 of 15 after a hand regrade; runs with a false done 2/9 vs 2/9, the judge caught none; $0.1347 vs $0.0703 a run (+92%); graded pass 7/9 vs 4/9, 7/9 vs 6/9 after fixing grader errors. Haiku 5.5 | ❌ busted |
+| 100 | The tricks that worked and fit one run, stacked, against plain Claude | 16/18 vs 17/18 passed; quick fix $0.0128 vs $0.0100 (+28%), feature $0.0337 vs $0.0626 (up to -46%, auto mode's classifier calls not counted); plain hit 94 permission blocks on the feature, the stack 0. Everything changed at once. Haiku 5.5 | ❌ busted: no more passes |
 
 **Module 4, after 10 days of long sessions:** 3 kept, 1 cut, 6 optional. No long-session trick helped here. Missing docs and CLAUDE.md rules did.
 
@@ -159,7 +160,7 @@ A new row lands here the day its post goes live.
 ```mermaid
 flowchart TB
   M1["✅ 1-10 · Setup<br>your rules file"] --> M2["✅ 11-20 · Planning"] --> M3["✅ 21-30 · Prompting"] --> M4["✅ 31-40 · Context"] --> M5["✅ 41-50 · Verification"]
-  M5 --> M6["✅ 51-60 · Debugging"] --> M7["✅ 61-70 · Skills and MCP"] --> M8["✅ 71-80 · This month's tips"] --> M9["✅ 81-90 · Safety"] --> M10["▶️ 91-100 · Cost, models, long runs"]
+  M5 --> M6["✅ 51-60 · Debugging"] --> M7["✅ 61-70 · Skills and MCP"] --> M8["✅ 71-80 · This month's tips"] --> M9["✅ 81-90 · Safety"] --> M10["✅ 91-100 · Cost, models, long runs"]
   style M1 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
   style M2 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
   style M3 fill:#A3E635,stroke:#A3E635,color:#0B0B0D
